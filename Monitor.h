@@ -5,3 +5,7 @@
 - (void)start;
 - (void)stop;
 @end
+
+@interface PanelSegmentedControl : NSSegmentedControl
+- (instancetype)initWithFrame:(NSRect)frame labels:(NSArray<NSString *> *)labels target:(id)target action:(SEL)action;
+@end

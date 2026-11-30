@@ -31,6 +31,151 @@ static NSPoint panelOrigin(NSSize size, NSRect visible, NSRect anchor) {
 }
 @end
 
+@interface QuitMenuButton : NSButton
+@property NSImageView *glyph;
+@property NSTextField *caption;
+@property NSTrackingArea *hoverArea;
+@property BOOL hovered;
+@end
+
+@implementation QuitMenuButton
+- (instancetype)initWithFrame:(NSRect)frame {
+    if (!(self = [super initWithFrame:frame])) return nil;
+    self.bordered = NO;
+    self.title = @"";
+    self.focusRingType = NSFocusRingTypeExterior;
+    [self setAccessibilityLabel:@"退出咖啡因"];
+
+    self.glyph = [[NSImageView alloc] initWithFrame:NSMakeRect(15,6,16,16)];
+    NSImage *image = [NSImage imageWithSystemSymbolName:@"rectangle.portrait.and.arrow.right" accessibilityDescription:nil];
+    image.template = YES;
+    self.glyph.image = image;
+    [self.glyph setAccessibilityElement:NO];
+    [self addSubview:self.glyph];
+
+    self.caption = [NSTextField labelWithString:@"退出咖啡因"];
+    self.caption.frame = NSMakeRect(39,4,NSWidth(frame)-49,20);
+    self.caption.font = [NSFont systemFontOfSize:13];
+    [self.caption setAccessibilityElement:NO];
+    [self addSubview:self.caption];
+    [self updateHover:NO];
+    return self;
+}
+- (BOOL)acceptsFirstResponder { return YES; }
+- (NSView *)hitTest:(NSPoint)point { return [super hitTest:point] ? self : nil; }
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    if (self.hoverArea) [self removeTrackingArea:self.hoverArea];
+    self.hoverArea = [[NSTrackingArea alloc] initWithRect:NSZeroRect
+        options:NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect
+        owner:self userInfo:nil];
+    [self addTrackingArea:self.hoverArea];
+    NSPoint pointer = [self convertPoint:self.window.mouseLocationOutsideOfEventStream fromView:nil];
+    [self updateHover:self.window.visible && NSPointInRect(pointer,self.bounds)];
+}
+- (void)mouseEntered:(NSEvent *)event { [self updateHover:YES]; }
+- (void)mouseExited:(NSEvent *)event { [self updateHover:NO]; }
+- (void)updateHover:(BOOL)hovered {
+    self.hovered = hovered;
+    NSColor *foreground = hovered ? NSColor.selectedMenuItemTextColor : NSColor.labelColor;
+    self.glyph.contentTintColor = foreground;
+    self.caption.textColor = foreground;
+    [self setNeedsDisplay:YES];
+}
+- (void)drawRect:(NSRect)dirtyRect {
+    if (self.hovered) {
+        [NSColor.selectedContentBackgroundColor setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:8 yRadius:8] fill];
+    }
+}
+- (NSRect)focusRingMaskBounds { return self.bounds; }
+- (void)drawFocusRingMask {
+    [[NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:8 yRadius:8] fill];
+}
+@end
+
+@interface AppearanceButton : NSButton
+@property NSView<GlassSurface> *glassBackdrop;
+@property NSTrackingArea *hoverArea;
+@property(nonatomic) BOOL menuTracking;
+@property(nonatomic) BOOL hovered;
+@end
+
+@implementation AppearanceButton
+- (instancetype)initWithFrame:(NSRect)frame {
+    if (!(self = [super initWithFrame:frame])) return nil;
+    NSImage *sun = [NSImage imageWithSystemSymbolName:@"sun.max" accessibilityDescription:nil];
+    self.image = [sun imageWithSymbolConfiguration:
+        [NSImageSymbolConfiguration configurationWithPointSize:15 weight:NSFontWeightRegular]];
+    self.image.template = YES;
+    self.title = @"";
+    self.imagePosition = NSImageOnly;
+    self.imageScaling = NSImageScaleNone;
+    self.bordered = NO;
+    self.focusRingType = NSFocusRingTypeExterior;
+    self.toolTip = @"外观";
+    [self setAccessibilityLabel:@"外观"];
+
+    NSRect glassFrame = NSInsetRect(frame,1,1);
+    self.glassBackdrop = [[NSClassFromString(@"NSGlassEffectView") alloc] initWithFrame:glassFrame];
+    self.glassBackdrop.cornerRadius = NSWidth(glassFrame) / 2;
+    self.glassBackdrop.contentView = [[NSView alloc] initWithFrame:(NSRect){NSZeroPoint,glassFrame.size}];
+    [self.glassBackdrop setAccessibilityElement:NO];
+    [self updateVisualState];
+    return self;
+}
+- (BOOL)acceptsFirstResponder { return YES; }
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    if (self.hoverArea) [self removeTrackingArea:self.hoverArea];
+    self.hoverArea = [[NSTrackingArea alloc] initWithRect:NSZeroRect
+        options:NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect
+        owner:self userInfo:nil];
+    [self addTrackingArea:self.hoverArea];
+    [self syncPointer];
+}
+- (void)syncPointer {
+    NSPoint pointer = [self convertPoint:self.window.mouseLocationOutsideOfEventStream fromView:nil];
+    self.hovered = self.window.visible && NSPointInRect(pointer,self.bounds);
+    [self updateVisualState];
+}
+- (void)mouseEntered:(NSEvent *)event {
+    self.hovered = YES;
+    [self updateVisualState];
+}
+- (void)mouseExited:(NSEvent *)event {
+    self.hovered = NO;
+    [self updateVisualState];
+}
+- (void)setMenuTracking:(BOOL)menuTracking {
+    _menuTracking = menuTracking;
+    [self syncPointer];
+}
+- (void)highlight:(BOOL)flag {
+    [super highlight:flag];
+    [self updateVisualState];
+}
+- (void)updateVisualState {
+    BOOL pressed = self.cell.highlighted;
+    BOOL highlighted = self.hovered || self.menuTracking || pressed;
+    self.glassBackdrop.hidden = !highlighted;
+    self.glassBackdrop.alphaValue = pressed ? 0.78 : 1;
+    self.contentTintColor = highlighted ? NSColor.labelColor : NSColor.secondaryLabelColor;
+}
+- (NSRect)focusRingMaskBounds { return NSInsetRect(self.bounds,1,1); }
+- (void)drawFocusRingMask {
+    [[NSBezierPath bezierPathWithOvalInRect:self.focusRingMaskBounds] fill];
+}
+@end
+
+typedef NS_ENUM(NSInteger, PanelAppearance) {
+    PanelAppearanceSystem,
+    PanelAppearanceLight,
+    PanelAppearanceDark
+};
+
+static NSString *const panelAppearanceKey = @"panelAppearance";
+
 @interface CaffeineBar : NSObject <NSApplicationDelegate>
 @property(strong) NSStatusItem *item;
 @property(strong) Monitor *monitor;
@@ -39,6 +184,7 @@ static NSPoint panelOrigin(NSSize size, NSRect visible, NSRect anchor) {
 @property(strong) NSImageView *symbol;
 @property(strong) NSTextField *heading;
 @property(strong) NSSwitch *power;
+@property(nonatomic) BOOL appearanceMenuOpen;
 @property(strong) NSSegmentedControl *duration;
 @property(strong) NSTextField *detail;
 @property NSTimeInterval start;
@@ -51,49 +197,54 @@ static NSPoint panelOrigin(NSSize size, NSRect visible, NSRect anchor) {
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
     self.item = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
     self.item.button.target = self;
-    self.item.button.action = @selector(statusClick:);
+    self.item.button.action = @selector(show:);
     [self.item.button sendActionOn:NSEventMaskLeftMouseUp | NSEventMaskRightMouseUp];
-    NSSize size = NSMakeSize(410, 405);
+    NSSize size = NSMakeSize(430, 420);
     NSView<GlassSurface> *glass = [[NSClassFromString(@"NSGlassEffectView") alloc] initWithFrame:(NSRect){NSZeroPoint,size}];
     NSView *body = [[NSView alloc] initWithFrame:(NSRect){NSZeroPoint,size}];
     // Let the native window frame clip the full-bleed glass to its own corners.
     glass.cornerRadius = 0;
     glass.contentView = body;
-    self.symbol = [[NSImageView alloc] initWithFrame:NSMakeRect(18,345,34,42)];
+    self.symbol = [[NSImageView alloc] initWithFrame:NSMakeRect(20,359,34,42)];
     self.symbol.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:25 weight:NSFontWeightRegular];
     [body addSubview:self.symbol];
     self.heading = [NSTextField labelWithString:@""];
-    self.heading.font = [NSFont systemFontOfSize:16 weight:NSFontWeightSemibold];
-    self.heading.frame = NSMakeRect(62,364,265,23);
+    self.heading.font = [NSFont systemFontOfSize:17 weight:NSFontWeightSemibold];
+    self.heading.frame = NSMakeRect(64,379,244,24);
     [body addSubview:self.heading];
-    self.power = [[NSSwitch alloc] initWithFrame:NSMakeRect(351,362,39,25)];
+    AppearanceButton *appearance = [[AppearanceButton alloc] initWithFrame:NSMakeRect(326,376,28,28)];
+    appearance.target = self;
+    appearance.action = @selector(showAppearanceMenu:);
+    [body addSubview:appearance.glassBackdrop];
+    [body addSubview:appearance];
+    self.power = [[NSSwitch alloc] initWithFrame:NSMakeRect(364,376,46,28)];
     self.power.target = self;
     self.power.action = @selector(toggle:);
     [self.power setAccessibilityLabel:@"保持 Mac 唤醒"];
     [body addSubview:self.power];
     self.detail = [NSTextField labelWithString:@""];
-    self.detail.textColor = NSColor.secondaryLabelColor;
+    self.detail.textColor = NSColor.labelColor;
     self.detail.font = [NSFont systemFontOfSize:12];
-    self.detail.frame = NSMakeRect(62,343,328,18);
+    self.detail.frame = NSMakeRect(64,358,346,18);
     [body addSubview:self.detail];
-    self.duration = [NSSegmentedControl segmentedControlWithLabels:@[@"6 小时",@"8 小时"] trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(choose:)];
-    NSTextField *label = [NSTextField labelWithString:@"保持唤醒时长"];
-    label.frame = NSMakeRect(18,308,102,19);
+    self.duration = [[PanelSegmentedControl alloc] initWithFrame:NSMakeRect(261,315,149,30)
+        labels:@[@"6 小时", @"8 小时"] target:self action:@selector(choose:)];
+    NSTextField *label = [NSTextField labelWithString:@"持续时长"];
+    label.frame = NSMakeRect(20,322,122,19);
     [body addSubview:label];
     [self.duration setAccessibilityLabel:@"保持唤醒时长"];
-    self.duration.frame = NSMakeRect(241,301,149,30);
-    self.duration.segmentDistribution = NSSegmentDistributionFillEqually;
     self.duration.selectedSegment = [NSUserDefaults.standardUserDefaults integerForKey:@"hours"] == 8 ? 1 : 0;
     [body addSubview:self.duration];
-    NSBox *separator = [[NSBox alloc] initWithFrame:NSMakeRect(18,291,372,1)];
+    NSBox *separator = [[NSBox alloc] initWithFrame:NSMakeRect(20,305,390,1)];
     separator.boxType = NSBoxSeparator;
     [body addSubview:separator];
-    self.monitor = [[Monitor alloc] initWithFrame:NSMakeRect(18,37,374,244) inView:body];
-    NSButton *quit = [NSButton buttonWithTitle:@"退出咖啡因" target:NSApp action:@selector(terminate:)];
-    quit.bordered = NO;
-    quit.font = [NSFont systemFontOfSize:12];
-    [quit sizeToFit];
-    [quit setFrameOrigin:NSMakePoint(18,12)];
+    self.monitor = [[Monitor alloc] initWithFrame:NSMakeRect(20,51,390,245) inView:body];
+    QuitMenuButton *quit = [[QuitMenuButton alloc] initWithFrame:NSMakeRect(5,7,size.width-10,28)];
+    quit.target = NSApp;
+    quit.action = @selector(terminate:);
+    NSBox *footerRule = [[NSBox alloc] initWithFrame:NSMakeRect(20,40,390,1)];
+    footerRule.boxType = NSBoxSeparator;
+    [body addSubview:footerRule];
     [body addSubview:quit];
     self.panel = [[GlassPanel alloc] initWithContentRect:(NSRect){NSZeroPoint,size}
         styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskFullSizeContentView | NSWindowStyleMaskNonactivatingPanel
@@ -112,15 +263,18 @@ static NSPoint panelOrigin(NSSize size, NSRect visible, NSRect anchor) {
     self.panel.hidesOnDeactivate = NO;
     self.panel.collectionBehavior = NSWindowCollectionBehaviorMoveToActiveSpace | NSWindowCollectionBehaviorFullScreenAuxiliary;
     self.panel.contentView = glass;
+    [self applyAppearance];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(panelLostFocus:) name:NSWindowDidResignKeyNotification object:self.panel];
     [NSWorkspace.sharedWorkspace.notificationCenter addObserver:self selector:@selector(frontAppChanged:) name:NSWorkspaceDidActivateApplicationNotification object:nil];
     __weak CaffeineBar *weakSelf = self;
     self.panel.didOrderOut = ^{ [weakSelf.monitor stop]; };
     self.outsideClick = [NSEvent addGlobalMonitorForEventsMatchingMask:
         NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown | NSEventMaskOtherMouseDown
-        handler:^(NSEvent *event){ [weakSelf.panel orderOut:nil]; }];
+        handler:^(NSEvent *event){
+            if (!weakSelf.appearanceMenuOpen && ![weakSelf mouseOverStatusButton]) [weakSelf.panel orderOut:nil];
+        }];
     [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent *(NSEvent *event){
-        if (weakSelf.panel.visible && event.keyCode == 53) {
+        if (weakSelf.panel.visible && !weakSelf.appearanceMenuOpen && event.keyCode == 53) {
             [weakSelf.panel orderOut:nil];
             return nil;
         }
@@ -130,26 +284,69 @@ static NSPoint panelOrigin(NSSize size, NSRect visible, NSRect anchor) {
     [NSWorkspace.sharedWorkspace.notificationCenter addObserver:self selector:@selector(systemWoke:) name:NSWorkspaceDidWakeNotification object:nil];
     [self refresh];
 }
+- (PanelAppearance)appearancePreference {
+    NSInteger preference = [NSUserDefaults.standardUserDefaults integerForKey:panelAppearanceKey];
+    return preference == PanelAppearanceLight || preference == PanelAppearanceDark ? preference : PanelAppearanceSystem;
+}
+- (void)applyAppearance {
+    NSAppearanceName name = nil;
+    switch (self.appearancePreference) {
+        case PanelAppearanceLight: name = NSAppearanceNameAqua; break;
+        case PanelAppearanceDark: name = NSAppearanceNameDarkAqua; break;
+        case PanelAppearanceSystem: break;
+    }
+    self.panel.appearance = name ? [NSAppearance appearanceNamed:name] : nil;
+}
+- (void)showAppearanceMenu:(AppearanceButton *)sender {
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:@"外观"];
+    menu.appearance = self.panel.effectiveAppearance;
+    menu.showsStateColumn = YES;
+    PanelAppearance current = self.appearancePreference;
+    NSArray<NSString *> *titles = @[@"跟随系统", @"浅色", @"深色"];
+    for (NSInteger i = 0; i < (NSInteger)titles.count; i++) {
+        NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:titles[i] action:@selector(chooseAppearance:) keyEquivalent:@""];
+        item.target = self;
+        item.tag = i;
+        item.state = i == current ? NSControlStateValueOn : NSControlStateValueOff;
+        [menu addItem:item];
+    }
+    // Native menu tracking can temporarily take focus from the nonactivating panel.
+    BOOL restoreKey = self.panel.keyWindow;
+    self.appearanceMenuOpen = YES;
+    sender.menuTracking = YES;
+    CGFloat y = sender.flipped ? NSMaxY(sender.bounds) + 4 : NSMinY(sender.bounds) - 4;
+    [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(NSMinX(sender.bounds),y) inView:sender];
+    if (restoreKey && self.panel.visible && !self.panel.keyWindow) [self.panel makeKeyWindow];
+    self.appearanceMenuOpen = NO;
+    sender.menuTracking = NO;
+}
+- (void)chooseAppearance:(NSMenuItem *)sender {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    if (sender.tag == PanelAppearanceSystem) [defaults removeObjectForKey:panelAppearanceKey];
+    else [defaults setInteger:sender.tag forKey:panelAppearanceKey];
+    [self applyAppearance];
+}
+- (BOOL)mouseOverStatusButton {
+    NSStatusBarButton *button = self.item.button;
+    NSWindow *window = button.window;
+    if (!window.visible || button.hiddenOrHasHiddenAncestor) return NO;
+    NSRect bounds = [window convertRectToScreen:[button convertRect:button.bounds toView:nil]];
+    return NSPointInRect(NSEvent.mouseLocation, bounds);
+}
 - (void)panelLostFocus:(NSNotification *)note {
-    [self.panel orderOut:nil];
+    if (self.appearanceMenuOpen) return;
+    NSEventType type = NSApp.currentEvent.type;
+    BOOL mouseClick = NSEvent.pressedMouseButtons || type == NSEventTypeLeftMouseUp || type == NSEventTypeRightMouseUp;
+    if (!mouseClick || ![self mouseOverStatusButton]) [self.panel orderOut:nil];
 }
 - (void)frontAppChanged:(NSNotification *)note {
     NSRunningApplication *app = note.userInfo[NSWorkspaceApplicationKey];
-    if (self.panel.visible && app && app.processIdentifier != NSProcessInfo.processInfo.processIdentifier) {
+    if (!self.appearanceMenuOpen && self.panel.visible && app && app.processIdentifier != NSProcessInfo.processInfo.processIdentifier) {
         [self.panel orderOut:nil];
     }
 }
 - (NSInteger)hours {
     return self.duration.selectedSegment == 1 ? 8 : 6;
-}
-- (void)statusClick:(id)sender {
-    NSEvent *event = NSApp.currentEvent;
-    if (event.type == NSEventTypeRightMouseUp || (event.modifierFlags & NSEventModifierFlagControl)) {
-        [self show:sender];
-    } else {
-        [self.panel orderOut:nil];
-        [self toggle:sender];
-    }
 }
 - (void)choose:(id)sender {
     if (self.assertion && self.end <= continuousSeconds()) [self stop];
@@ -171,8 +368,11 @@ static NSPoint panelOrigin(NSSize size, NSRect visible, NSRect anchor) {
     IOReturn result = IOPMAssertionCreateWithDescription(kIOPMAssertionTypePreventUserIdleSystemSleep, CFSTR("CaffeineBar"), NULL, NULL, NULL, remaining, kIOPMAssertionTimeoutActionRelease, &replacement);
     if (result != kIOReturnSuccess) {
         [self refresh];
-        self.detail.stringValue = @"设置失败，请再试一次";
         if (!self.panel.visible) [self show:nil];
+        NSString *failure = @"设置失败，请再试一次";
+        self.power.toolTip = failure;
+        NSAccessibilityPostNotificationWithUserInfo(self.power, NSAccessibilityAnnouncementRequestedNotification,
+            @{NSAccessibilityAnnouncementKey:failure, NSAccessibilityPriorityKey:@(NSAccessibilityPriorityHigh)});
         return NO;
     }
     if (self.assertion) IOPMAssertionRelease(self.assertion);
@@ -214,7 +414,8 @@ static NSPoint panelOrigin(NSSize size, NSRect visible, NSRect anchor) {
 - (void)refresh {
     BOOL on = self.assertion != 0;
     self.power.state = on ? NSControlStateValueOn : NSControlStateValueOff;
-    self.heading.stringValue = on ? @"正在保持唤醒" : @"咖啡因已关闭";
+    self.power.toolTip = @"防止 Mac 因空闲而睡眠";
+    self.heading.stringValue = on ? @"正在保持唤醒" : @"防睡眠已关闭";
     NSString *status = @"已关闭";
     if (on) {
         NSDateFormatter *format = [NSDateFormatter new];
@@ -223,13 +424,13 @@ static NSPoint panelOrigin(NSSize size, NSRect visible, NSRect anchor) {
         NSString *left = minutes >= 60 ? [NSString stringWithFormat:@"%ld 小时 %ld 分",minutes / 60,minutes % 60] : [NSString stringWithFormat:@"%ld 分",minutes];
         status = [NSString stringWithFormat:@"剩余 %@ · %@ 结束",left,[format stringFromDate:[NSDate dateWithTimeIntervalSinceNow:self.end - continuousSeconds()]]];
     }
-    self.detail.stringValue = on ? status : [NSString stringWithFormat:@"开启后保持唤醒 %ld 小时", self.hours];
+    self.detail.stringValue = on ? status : @"Mac 按系统设置睡眠";
     NSImage *image = [NSImage imageWithSystemSymbolName:on ? @"cup.and.saucer.fill" : @"cup.and.saucer" accessibilityDescription:@"咖啡因"];
     image.template = YES;
     self.symbol.image = image;
     self.symbol.contentTintColor = on ? NSColor.controlAccentColor : NSColor.secondaryLabelColor;
     self.item.button.image = image;
-    self.item.button.toolTip = [NSString stringWithFormat:@"%@\n单击%@ · 右键打开面板",status,on ? @"关闭" : @"开启"];
+    self.item.button.toolTip = [NSString stringWithFormat:@"%@\n单击打开面板", status];
 }
 - (void)woke:(NSNotification *)note {
     if (self.end) [self tick];

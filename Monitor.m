@@ -1,14 +1,13 @@
 #import "Monitor.h"
+#import "Hardware.h"
 #import <SystemConfiguration/SystemConfiguration.h>
 #import <mach/mach.h>
 #import <libproc.h>
-#import <sys/mount.h>
 #import <sys/sysctl.h>
 #import <ifaddrs.h>
 #import <net/if.h>
 #import <net/if_mib.h>
 #import <netdb.h>
-#import <unistd.h>
 
 static double now(void) { return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / 1e9; }
 
@@ -83,6 +82,8 @@ static NSArray *networkRates(NSDictionary *before, NSDictionary *after, double e
 @property double timestamp;
 @property NSArray *disk;
 @property double diskTime;
+@property BOOL cancelled;
+@property(nonatomic) BOOL busy;
 @end
 @implementation SampleSession
 @end
@@ -118,11 +119,8 @@ static NSDictionary *overview(SampleSession *session) {
 
     double time = now();
     if (!session.diskTime || time - session.diskTime >= 10) {
-        struct statfs fs;
-        const char *path = access("/System/Volumes/Data", F_OK) == 0 ? "/System/Volumes/Data" : "/";
-        if (statfs(path, &fs) == 0 && fs.f_blocks) {
-            session.disk = @[@(MIN(fs.f_bavail, fs.f_blocks) * fs.f_bsize), @(fs.f_blocks * fs.f_bsize)];
-        } else session.disk = nil;
+        StartupDiskCapacity disk = ReadStartupDiskCapacity();
+        session.disk = disk.total ? @[@(disk.available), @(disk.total)] : nil;
         session.diskTime = time;
     }
     if (session.disk) values[@"disk"] = session.disk;
@@ -171,15 +169,45 @@ static NSTextField *label(NSView *parent, NSRect frame, CGFloat size, BOOL secon
 
 static const NSTimeInterval rateHistoryDuration = 60;
 
+static double roundedScale(double peak) {
+    double base = pow(10, floor(log10(peak)));
+    double ratio = peak / base;
+    return base * (ratio <= 1 ? 1 : ratio <= 2 ? 2 : ratio <= 5 ? 5 : 10);
+}
+
 static double ratePlotLimit(NSArray<NSArray *> *points) {
     double peak = 1000;
     for (NSArray *point in points) {
         if (point.count == 3) peak = MAX(peak, MAX([point[1] doubleValue], [point[2] doubleValue]));
     }
-    double base = pow(10, floor(log10(peak)));
-    double ratio = peak / base;
-    return base * (ratio <= 1 ? 1 : ratio <= 2 ? 2 : ratio <= 5 ? 5 : 10);
+    return roundedScale(peak);
 }
+
+static void styleRateLine(NSBezierPath *path, BOOL upload) {
+    NSColor *color = upload ? NSColor.systemOrangeColor : NSColor.systemBlueColor;
+    [color setStroke];
+    path.lineWidth = 1.7;
+    path.lineCapStyle = NSLineCapStyleRound;
+    path.lineJoinStyle = NSLineJoinStyleRound;
+    if (upload) {
+        CGFloat dash[] = {3, 3};
+        [path setLineDash:dash count:2 phase:0];
+    }
+}
+
+@interface RateLegendMark : NSView
+@property BOOL upload;
+@end
+@implementation RateLegendMark
+- (void)drawRect:(NSRect)rect {
+    NSBezierPath *path = [NSBezierPath bezierPath];
+    styleRateLine(path, self.upload);
+    CGFloat y = NSMidY(self.bounds);
+    [path moveToPoint:NSMakePoint(1,y)];
+    [path lineToPoint:NSMakePoint(NSWidth(self.bounds)-1,y)];
+    [path stroke];
+}
+@end
 
 @interface RateGraph : NSView
 @property NSArray<NSArray *> *points;
@@ -188,7 +216,7 @@ static double ratePlotLimit(NSArray<NSArray *> *points) {
 - (void)drawRect:(NSRect)rect {
     CGFloat width = NSWidth(self.bounds), height = NSHeight(self.bounds);
     NSDictionary *axisStyle = @{NSFontAttributeName:[NSFont monospacedDigitSystemFontOfSize:10 weight:NSFontWeightRegular],
-                                NSForegroundColorAttributeName:NSColor.secondaryLabelColor};
+                                NSForegroundColorAttributeName:[NSColor.labelColor colorWithAlphaComponent:0.78]};
     double ceiling = ratePlotLimit(self.points);
     NSString *maximum = speed(ceiling);
     NSString *zero = @"0";
@@ -206,16 +234,9 @@ static double ratePlotLimit(NSArray<NSArray *> *points) {
         [NSBezierPath strokeLineFromPoint:NSMakePoint(0,y) toPoint:NSMakePoint(right,y)];
     }
     double last = [self.points.lastObject.firstObject doubleValue];
-    NSArray *colors = @[NSColor.systemBlueColor, NSColor.systemOrangeColor];
     for (NSUInteger series = 1; series <= 2; series++) {
-        [colors[series - 1] setStroke];
         NSBezierPath *path = [NSBezierPath bezierPath];
-        path.lineWidth = 1.7;
-        path.lineJoinStyle = NSLineJoinStyleRound;
-        if (series == 2) {
-            CGFloat dash[] = {3, 2};
-            [path setLineDash:dash count:2 phase:0];
-        }
+        styleRateLine(path, series == 2);
         BOOL connected = NO;
         for (NSArray *point in self.points) {
             if (point.count != 3) { connected = NO; continue; }
@@ -229,25 +250,156 @@ static double ratePlotLimit(NSArray<NSArray *> *points) {
 }
 @end
 
+@interface UsageBarView : NSView
+@property(nonatomic) double fraction;
+@property CGFloat trailingInset;
+@property BOOL showsTrack;
+@end
+
+@implementation UsageBarView
+- (void)setFraction:(double)fraction {
+    _fraction = MIN(1, MAX(0, fraction));
+    [self setNeedsDisplay:YES];
+}
+- (void)drawRect:(NSRect)dirtyRect {
+    NSRect bar = NSInsetRect(self.bounds,0,1);
+    bar.size.width -= self.trailingInset;
+    CGFloat filledWidth = NSWidth(bar) * self.fraction;
+    if (filledWidth < 1) return;
+    CGFloat radius = MIN(3, NSHeight(bar) / 2);
+    if (self.showsTrack) {
+        [[NSColor.labelColor colorWithAlphaComponent:0.10] setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:bar xRadius:radius yRadius:radius] fill];
+    }
+    bar.size.width = filledWidth;
+    [[NSColor.systemBlueColor colorWithAlphaComponent:(self.showsTrack ? 0.60 : 0.28)] setFill];
+    [[NSBezierPath bezierPathWithRoundedRect:bar xRadius:radius yRadius:radius] fill];
+}
+@end
+
+static NSColor *cpuLoadColor(NSInteger percent) {
+    if (percent >= 80) return NSColor.systemRedColor;
+    if (percent >= 50) return NSColor.systemOrangeColor;
+    return NSColor.systemGreenColor;
+}
+
+@interface CPULoadBar : NSView
+@property(nonatomic, readonly) NSNumber *usage;
+@property(nonatomic, readonly) NSInteger displayPercent;
+- (void)updateUsage:(NSNumber *)usage displayPercent:(NSInteger)percent;
+@end
+
+@implementation CPULoadBar
+- (void)updateUsage:(NSNumber *)usage displayPercent:(NSInteger)percent {
+    _usage = usage;
+    _displayPercent = percent;
+    [self setNeedsDisplay:YES];
+}
+- (void)drawRect:(NSRect)dirtyRect {
+    if (!self.usage) return;
+    const CGFloat length = 104, height = 6;
+    NSRect track = NSMakeRect(NSMaxX(self.bounds)-length-2,NSMidY(self.bounds)-height/2,length,height);
+    [[NSColor.labelColor colorWithAlphaComponent:0.12] setFill];
+    [[NSBezierPath bezierPathWithRoundedRect:track xRadius:3 yRadius:3] fill];
+    double usage = self.usage.doubleValue;
+    track.size.width *= MIN(1, MAX(0, usage));
+    if (NSWidth(track) <= 0) return;
+    [cpuLoadColor(self.displayPercent) setFill];
+    CGFloat radius = MIN(3, NSWidth(track)/2);
+    [[NSBezierPath bezierPathWithRoundedRect:track xRadius:radius yRadius:radius] fill];
+}
+@end
+
+@interface PanelSegmentedCell : NSSegmentedCell
+@end
+
+@implementation PanelSegmentedCell
+- (void)drawWithFrame:(NSRect)frame inView:(NSView *)view {
+    NSRect track = NSInsetRect(frame, 2, 2);
+    [[NSColor.labelColor colorWithAlphaComponent:0.075] setFill];
+    [[NSBezierPath bezierPathWithRoundedRect:track xRadius:8 yRadius:8] fill];
+
+    BOOL dark = [[view.effectiveAppearance bestMatchFromAppearancesWithNames:@[
+        NSAppearanceNameAqua, NSAppearanceNameDarkAqua]] isEqualToString:NSAppearanceNameDarkAqua];
+    CGFloat segmentWidth = NSWidth(track) / self.segmentCount;
+    for (NSInteger i = 0; i < self.segmentCount; i++) {
+        NSRect segment = NSMakeRect(NSMinX(track) + segmentWidth * i, NSMinY(track), segmentWidth, NSHeight(track));
+        BOOL selected = [self isSelectedForSegment:i];
+        if (selected) {
+            [[NSColor.whiteColor colorWithAlphaComponent:dark ? 0.14 : 0.32] setFill];
+            [[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(segment,2,2) xRadius:6 yRadius:6] fill];
+        }
+        NSString *title = [self labelForSegment:i];
+        NSDictionary *attributes = @{
+            NSFontAttributeName:[NSFont systemFontOfSize:13 weight:selected ? NSFontWeightSemibold : NSFontWeightRegular],
+            NSForegroundColorAttributeName:NSColor.labelColor
+        };
+        NSSize textSize = [title sizeWithAttributes:attributes];
+        [title drawAtPoint:NSMakePoint(
+            round(NSMidX(segment) - textSize.width / 2),
+            round(NSMidY(segment) - textSize.height / 2)) withAttributes:attributes];
+    }
+}
+@end
+
+@implementation PanelSegmentedControl
+- (instancetype)initWithFrame:(NSRect)frame labels:(NSArray<NSString *> *)labels target:(id)target action:(SEL)action {
+    if (!(self = [super initWithFrame:frame])) return nil;
+    self.cell = [PanelSegmentedCell new];
+    self.segmentCount = labels.count;
+    for (NSInteger i = 0; i < (NSInteger)labels.count; i++) [self setLabel:labels[i] forSegment:i];
+    self.trackingMode = NSSegmentSwitchTrackingSelectOne;
+    self.segmentDistribution = NSSegmentDistributionFillEqually;
+    self.target = target;
+    self.action = action;
+    return self;
+}
+- (void)mouseDown:(NSEvent *)event {
+    if (!self.enabled) return;
+    NSEvent *release = [self.window nextEventMatchingMask:NSEventMaskLeftMouseUp];
+    if (!release) return;
+    NSPoint point = [self convertPoint:release.locationInWindow fromView:nil];
+    if (!NSPointInRect(point,self.bounds)) return;
+    NSInteger segment = (NSInteger)((point.x - NSMinX(self.bounds)) / NSWidth(self.bounds) * self.segmentCount);
+    if (segment == self.selectedSegment || ![self isEnabledForSegment:segment]) return;
+    self.selectedSegment = segment;
+    [self setNeedsDisplay:YES];
+    [self sendAction:self.action to:self.target];
+}
+@end
+
+typedef NS_ENUM(NSUInteger, MonitorPage) {
+    MonitorPageClosed,
+    MonitorPageOverview,
+    MonitorPageAppMemory,
+    MonitorPageHardware
+};
+
 @interface Monitor ()
 @property NSView *summary;
+@property HardwareDetailsView *hardwareDetails;
 @property NSView *ranking;
 @property NSSegmentedControl *tabs;
 @property NSTextField *cpu;
+@property CPULoadBar *cpuBar;
 @property NSTextField *memory;
 @property NSTextField *disk;
+@property NSTextField *memoryContext;
+@property NSTextField *diskContext;
+@property UsageBarView *memoryBar;
+@property UsageBarView *diskBar;
 @property NSTextField *pressure;
 @property NSTextField *down;
 @property NSTextField *up;
-@property NSTextField *rankTitle;
-@property NSArray<NSView *> *rows;
+@property NSTextField *rankStatus;
+@property NSArray<UsageBarView *> *rows;
 @property RateGraph *graph;
 @property NSTimer *timer;
 @property dispatch_source_t pressureSource;
 @property dispatch_queue_t queue;
 @property SampleSession *session;
-@property BOOL busy;
-@property double nextRank;
+@property BOOL running;
+@property MonitorPage page;
 @property NSMutableArray<NSArray *> *history;
 @end
 
@@ -258,10 +410,8 @@ static double ratePlotLimit(NSArray<NSArray *> *points) {
     NSView *container = [[NSView alloc] initWithFrame:frame];
     [parent addSubview:container];
     CGFloat width = NSWidth(frame), height = NSHeight(frame);
-    self.tabs = [NSSegmentedControl segmentedControlWithLabels:@[@"系统概览", @"应用内存"]
-        trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(changeTab:)];
-    self.tabs.frame = NSMakeRect(0,height-28,width,28);
-    self.tabs.segmentDistribution = NSSegmentDistributionFillEqually;
+    self.tabs = [[PanelSegmentedControl alloc] initWithFrame:NSMakeRect(0,height-28,width,28)
+        labels:@[@"系统概览", @"应用内存"] target:self action:@selector(changeTab:)];
     self.tabs.selectedSegment = 0;
     self.summary = [[NSView alloc] initWithFrame:NSMakeRect(0,0,width,height-37)];
     self.ranking = [[NSView alloc] initWithFrame:self.summary.frame];
@@ -270,71 +420,182 @@ static double ratePlotLimit(NSArray<NSArray *> *points) {
     [container addSubview:self.tabs];
     self.ranking.hidden = YES;
     CGFloat top = NSHeight(self.summary.bounds);
+    NSTextField *resources = label(self.summary, NSMakeRect(0,top-23,140,20),13,NO);
+    resources.stringValue = @"系统资源";
+    resources.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
+    NSButton *details = [NSButton buttonWithTitle:@"硬件详情" target:self action:@selector(showHardware:)];
+    details.bordered = NO;
+    details.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
+    details.contentTintColor = NSColor.controlAccentColor;
+    details.image = [NSImage imageWithSystemSymbolName:@"chevron.right" accessibilityDescription:nil];
+    details.imagePosition = NSImageTrailing;
+    [details sizeToFit];
+    [details setFrameOrigin:NSMakePoint(width - NSWidth(details.frame), top-19)];
+    [self.summary addSubview:details];
+
     NSArray *names = @[@"CPU", @"内存", @"启动磁盘"];
-    NSMutableArray *fields = [NSMutableArray array];
+    NSMutableArray *values = [NSMutableArray array], *contexts = [NSMutableArray array];
     for (NSInteger i=0; i<3; i++) {
-        CGFloat y = top - 23 - i*27;
-        label(self.summary, NSMakeRect(0,y,85,19),13,NO).stringValue = names[i];
-        NSTextField *value = label(self.summary, NSMakeRect(87,y,width-87,19),13,NO);
-        value.font = [NSFont monospacedDigitSystemFontOfSize:13 weight:NSFontWeightMedium];
+        CGFloat y = top - 50 - i*24;
+        NSView *nameGroup = [[NSView alloc] initWithFrame:NSMakeRect(0,0,100,19)];
+        label(nameGroup, NSMakeRect(0,0,62,19),13,NO).stringValue = names[i];
+        if (i == 1) {
+            self.pressure = label(nameGroup, NSMakeRect(34,1,66,17),11,NO);
+            self.pressure.font = [NSFont systemFontOfSize:11 weight:NSFontWeightMedium];
+            self.pressure.toolTip = @"macOS 报告可用内存吃紧";
+            self.pressure.hidden = YES;
+        }
+        NSTextField *value = [NSTextField labelWithString:@""];
         value.alignment = NSTextAlignmentRight;
-        [fields addObject:value];
+        value.font = [NSFont monospacedDigitSystemFontOfSize:13 weight:NSFontWeightSemibold];
+        value.lineBreakMode = NSLineBreakByTruncatingTail;
+        NSTextField *context = [NSTextField labelWithString:@""];
+        context.alignment = NSTextAlignmentRight;
+        context.font = [NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightRegular];
+        context.textColor = NSColor.labelColor;
+        context.lineBreakMode = NSLineBreakByTruncatingTail;
+        NSView *rightColumn = context;
+        if (i == 0) {
+            self.cpuBar = [CPULoadBar new];
+            [self.cpuBar setAccessibilityElement:NO];
+            [self.cpuBar.heightAnchor constraintEqualToConstant:19].active = YES;
+            rightColumn = self.cpuBar;
+        }
+        NSStackView *row = [NSStackView stackViewWithViews:@[nameGroup, value, rightColumn]];
+        row.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+        row.alignment = NSLayoutAttributeCenterY;
+        row.spacing = 10;
+        row.frame = NSMakeRect(0,y,width,19);
+        [NSLayoutConstraint activateConstraints:@[
+            [nameGroup.widthAnchor constraintEqualToConstant:100],
+            [nameGroup.heightAnchor constraintEqualToConstant:19],
+            [value.widthAnchor constraintEqualToConstant:111],
+            [rightColumn.widthAnchor constraintEqualToConstant:width - 231]
+        ]];
+        if (i > 0) {
+            UsageBarView *bar = [[UsageBarView alloc] initWithFrame:NSMakeRect(0,y-5,width,5)];
+            bar.showsTrack = YES;
+            [bar setAccessibilityElement:NO];
+            [self.summary addSubview:bar];
+            if (i == 1) self.memoryBar = bar; else self.diskBar = bar;
+        }
+        [self.summary addSubview:row];
+        [values addObject:value];
+        [contexts addObject:context];
     }
-    self.cpu = fields[0]; self.memory = fields[1]; self.disk = fields[2];
-    self.pressure = label(self.summary, NSMakeRect(0,top-100,width,17),11,YES);
-    label(self.summary, NSMakeRect(0,83,width,20),13,NO).stringValue = @"网络 · 最近 60 秒";
-    self.down = label(self.summary, NSMakeRect(0,62,width/2,19),12,NO);
-    self.up = label(self.summary, NSMakeRect(width/2,62,width/2,19),12,NO);
-    self.up.alignment = NSTextAlignmentRight;
-    self.down.toolTip = @"蓝色实线";
-    self.up.toolTip = @"橙色虚线";
-    self.graph = [[RateGraph alloc] initWithFrame:NSMakeRect(1,1,width-2,57)];
+    self.cpu = values[0]; self.memory = values[1]; self.disk = values[2];
+    self.memoryContext = contexts[1]; self.diskContext = contexts[2];
+    NSBox *networkRule = [[NSBox alloc] initWithFrame:NSMakeRect(0,100,width,1)];
+    networkRule.boxType = NSBoxSeparator;
+    [self.summary addSubview:networkRule];
+
+    NSTextField *networkTitle = label(self.summary, NSMakeRect(0,77,width,20),13,NO);
+    networkTitle.stringValue = @"网络 · 最近 60 秒";
+    networkTitle.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
+    NSMutableArray *rates = [NSMutableArray array];
+    for (NSInteger i=0; i<2; i++) {
+        CGFloat x = i * width / 2;
+        RateLegendMark *mark = [[RateLegendMark alloc] initWithFrame:NSMakeRect(x,57,18,19)];
+        mark.upload = i == 1;
+        [self.summary addSubview:mark];
+        NSTextField *rate = label(self.summary, NSMakeRect(x+24,57,width/2-24,19),12,NO);
+        rate.font = [NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightRegular];
+        [rates addObject:rate];
+    }
+    self.down = rates[0]; self.up = rates[1];
+    self.graph = [[RateGraph alloc] initWithFrame:NSMakeRect(1,0,width-2,53)];
     [self.summary addSubview:self.graph];
 
-    self.rankTitle = label(self.ranking, NSMakeRect(0,top-23,width,19),12,YES);
+    NSTextField *rankTitle = label(self.ranking, NSMakeRect(0,top-23,width,20),13,NO);
+    rankTitle.stringValue = @"主进程内存排行";
+    rankTitle.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
+    self.rankStatus = label(self.ranking, NSMakeRect(0,top-52,width,19),12,YES);
     NSMutableArray *rows = [NSMutableArray array];
     for (NSInteger i=0; i<5; i++) {
-        NSView *row = [[NSView alloc] initWithFrame:NSMakeRect(0,top-53-i*32,width,31)];
+        UsageBarView *row = [[UsageBarView alloc] initWithFrame:NSMakeRect(0,top-57-i*37,width,31)];
+        row.trailingInset = 104;
         [self.ranking addSubview:row];
-        NSImageView *icon = [[NSImageView alloc] initWithFrame:NSMakeRect(0,4,22,22)];
+        NSImageView *icon = [[NSImageView alloc] initWithFrame:NSMakeRect(8,5,21,21)];
         [row addSubview:icon];
-        label(row, NSMakeRect(30,12,width-130,18),13,NO);
-        NSTextField *amount = label(row, NSMakeRect(width-100,12,100,18),12,YES);
+        label(row, NSMakeRect(38,5,width-153,20),13,NO);
+        NSTextField *amount = label(row, NSMakeRect(width-104,5,96,20),13,NO);
+        amount.font = [NSFont monospacedDigitSystemFontOfSize:13 weight:NSFontWeightMedium];
         amount.alignment = NSTextAlignmentRight;
-        NSProgressIndicator *bar = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(30,1,width-30,7)];
-        bar.indeterminate = NO;
-        bar.controlSize = NSControlSizeSmall;
-        bar.maxValue = 1;
-        [row addSubview:bar];
         [rows addObject:row];
     }
     self.rows = rows;
     return self;
 }
+- (void)showHardware:(id)sender {
+    if (!self.hardwareDetails) {
+        NSView *container = self.summary.superview;
+        self.hardwareDetails = [[HardwareDetailsView alloc] initWithFrame:container.bounds
+            backTarget:self action:@selector(hideHardware:)];
+        [container addSubview:self.hardwareDetails];
+    }
+    self.summary.hidden = self.ranking.hidden = self.tabs.hidden = YES;
+    self.hardwareDetails.hidden = NO;
+    [self updateSampling];
+}
+- (void)hideHardware:(id)sender {
+    self.hardwareDetails.hidden = YES;
+    self.tabs.hidden = NO;
+    [self changeTab:nil];
+}
 - (void)changeTab:(id)sender {
     self.summary.hidden = self.tabs.selectedSegment == 1;
     self.ranking.hidden = !self.summary.hidden;
+    [self updateSampling];
 }
 - (void)start {
-    if (self.timer) return;
+    if (self.running) return;
+    self.running = YES;
+    self.history = [NSMutableArray array];
+    self.graph.points = self.history;
+    [self updateSampling];
+}
+- (void)updateSampling {
+    MonitorPage next = MonitorPageClosed;
+    if (self.running) {
+        next = self.tabs.hidden ? MonitorPageHardware :
+            self.tabs.selectedSegment == 1 ? MonitorPageAppMemory : MonitorPageOverview;
+    }
+    if (next == self.page) return;
+    [self.timer invalidate];
+    self.timer = nil;
+    self.session.cancelled = YES;
+    self.session = nil;
+    if (self.pressureSource) dispatch_source_cancel(self.pressureSource);
+    self.pressureSource = nil;
+    if (self.page == MonitorPageHardware) [self.hardwareDetails cancelRefresh];
+    self.page = next;
+    if (next == MonitorPageClosed) return;
+    if (next == MonitorPageHardware) {
+        [self.hardwareDetails refresh];
+        return;
+    }
+
     self.session = [SampleSession new];
+    if (next == MonitorPageOverview) [self prepareOverview];
+    else [self showApps:nil];
+    NSTimeInterval interval = next == MonitorPageOverview ? 1 : 5;
     __weak Monitor *weakSelf = self;
-    self.nextRank = 0;
-    [self prepareOverview];
-    [self showApps:nil];
-    self.timer = [NSTimer timerWithTimeInterval:1 repeats:YES block:^(NSTimer *timer){ [weakSelf sample]; }];
+    self.timer = [NSTimer timerWithTimeInterval:interval repeats:YES block:^(NSTimer *timer) {
+        [weakSelf sample];
+    }];
     self.timer.tolerance = 0.05;
     [NSRunLoop.mainRunLoop addTimer:self.timer forMode:NSRunLoopCommonModes];
     [self sample];
 }
 - (void)prepareOverview {
-    self.history = [NSMutableArray array];
-    self.graph.points = self.history;
     [self.graph setNeedsDisplay:YES];
     self.cpu.stringValue = self.memory.stringValue = self.disk.stringValue = @"—";
-    self.pressure.stringValue = @"内存压力 · 暂无系统通知";
-    self.down.stringValue = @"↓ 下载 —";
-    self.up.stringValue = @"↑ 上传 —";
+    [self.cpuBar updateUsage:nil displayPercent:0];
+    [self showMemoryPressure:0];
+    self.memoryContext.stringValue = self.diskContext.stringValue = @"";
+    self.memoryBar.fraction = self.diskBar.fraction = 0;
+    self.down.stringValue = @"下载  等待采样";
+    self.up.stringValue = @"上传  等待采样";
     self.pressureSource = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
         DISPATCH_MEMORYPRESSURE_NORMAL | DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL, dispatch_get_main_queue());
     dispatch_source_t source = self.pressureSource;
@@ -344,56 +605,70 @@ static double ratePlotLimit(NSArray<NSArray *> *points) {
         Monitor *monitor = weakSelf;
         dispatch_source_t current = weakSource;
         if (!current || monitor.pressureSource != current) return;
-        unsigned long event = dispatch_source_get_data(current);
-        NSString *status = event & DISPATCH_MEMORYPRESSURE_CRITICAL ? @"严重" :
-                           event & DISPATCH_MEMORYPRESSURE_WARN ? @"较高" : @"正常";
-        monitor.pressure.stringValue = [@"内存压力 · " stringByAppendingString:status];
+        [monitor showMemoryPressure:dispatch_source_get_data(current)];
     });
     dispatch_resume(source);
 }
+- (void)showMemoryPressure:(unsigned long)event {
+    BOOL critical = (event & DISPATCH_MEMORYPRESSURE_CRITICAL) != 0;
+    BOOL warning = (event & DISPATCH_MEMORYPRESSURE_WARN) != 0;
+    self.pressure.hidden = !critical && !warning;
+    self.pressure.stringValue = critical ? @"压力严重" : warning ? @"压力偏高" : @"";
+    self.pressure.textColor = critical ? NSColor.systemRedColor : NSColor.labelColor;
+}
 - (void)stop {
-    [self.timer invalidate];
-    self.timer = nil;
-    self.session = nil;
+    self.running = NO;
+    [self updateSampling];
     self.history = nil;
     self.graph.points = nil;
-    if (self.pressureSource) dispatch_source_cancel(self.pressureSource);
-    self.pressureSource = nil;
+    if (self.hardwareDetails && !self.hardwareDetails.hidden) [self hideHardware:nil];
 }
 - (void)sample {
     SampleSession *session = self.session;
-    if (!session || self.busy) return;
-    self.busy = YES;
+    if (!session || session.busy) return;
+    session.busy = YES;
+    BOOL readingApps = self.page == MonitorPageAppMemory;
     NSArray *apps = nil;
-    if (!self.ranking.hidden && now() >= self.nextRank) {
-        self.nextRank = now() + 5;
+    if (readingApps) {
         NSPredicate *regular = [NSPredicate predicateWithBlock:^BOOL(NSRunningApplication *app, NSDictionary *bindings) {
             return app.activationPolicy == NSApplicationActivationPolicyRegular && !app.terminated;
         }];
         apps = [NSWorkspace.sharedWorkspace.runningApplications filteredArrayUsingPredicate:regular];
     }
     dispatch_async(self.queue, ^{
-        NSDictionary *values = overview(session);
-        NSArray *ranking = apps ? appMemory(apps) : nil;
+        if (session.cancelled) return;
+        NSDictionary *values = readingApps ? nil : overview(session);
+        NSArray *ranking = readingApps ? appMemory(apps) : nil;
         dispatch_async(dispatch_get_main_queue(), ^{
-            self.busy = NO;
-            if (self.session != session) { [self sample]; return; }
-            [self showOverview:values];
-            if (ranking) [self showApps:ranking];
+            session.busy = NO;
+            if (self.session != session) return;
+            if (readingApps) [self showApps:ranking];
+            else [self showOverview:values];
         });
     });
 }
 - (void)showOverview:(NSDictionary *)values {
     NSNumber *cpu = values[@"cpu"];
-    self.cpu.stringValue = cpu ? [NSString stringWithFormat:@"%.0f%%", cpu.doubleValue * 100] : @"—";
+    NSInteger percent = lround(cpu.doubleValue * 100);
+    [self.cpuBar updateUsage:cpu displayPercent:percent];
+    self.cpu.stringValue = cpu ? [NSString stringWithFormat:@"%ld%%", (long)percent] : @"—";
     NSArray *mem = values[@"memory"], *disk = values[@"disk"];
-    self.memory.stringValue = mem ? [NSString stringWithFormat:@"%.1f / %.1f GiB · %.0f%%",
-        [mem[0] doubleValue] / 1073741824.0, [mem[1] doubleValue] / 1073741824.0, 100 * [mem[0] doubleValue] / [mem[1] doubleValue]] : @"—";
-    self.disk.stringValue = disk ? [NSString stringWithFormat:@"可用 %@ / %@ · 已占 %.0f%%",
-        capacity([disk[0] doubleValue]), capacity([disk[1] doubleValue]), 100 * (1 - [disk[0] doubleValue] / [disk[1] doubleValue])] : @"—";
+    double memoryTotal = [mem[1] doubleValue], diskTotal = [disk[1] doubleValue];
+    double memoryUsed = [mem[0] doubleValue], diskAvailable = [disk[0] doubleValue];
+    double memoryFraction = memoryTotal > 0 ? memoryUsed / memoryTotal : 0;
+    double diskFraction = diskTotal > 0 ? (diskTotal - diskAvailable) / diskTotal : 0;
+    self.memoryBar.fraction = memoryFraction;
+    self.diskBar.fraction = diskFraction;
+    self.memory.stringValue = memoryTotal > 0 ? [NSString stringWithFormat:@"已用 %.1f GiB",
+        memoryUsed / 1073741824.0] : @"—";
+    self.memoryContext.stringValue = memoryTotal > 0 ? [NSString stringWithFormat:@"总量 %.1f GiB · 已用 %.0f%%",
+        memoryTotal / 1073741824.0, 100 * memoryFraction] : @"";
+    self.disk.stringValue = diskTotal > 0 ? [@"可用 " stringByAppendingString:capacity(diskAvailable)] : @"—";
+    self.diskContext.stringValue = diskTotal > 0 ? [NSString stringWithFormat:@"总量 %@ · 已占 %.0f%%",
+        capacity(diskTotal), 100 * diskFraction] : @"";
     NSArray *rate = values[@"rates"];
-    self.down.stringValue = rate ? [@"↓ 下载 " stringByAppendingString:speed([rate[0] doubleValue])] : @"↓ 下载 —";
-    self.up.stringValue = rate ? [@"↑ 上传 " stringByAppendingString:speed([rate[1] doubleValue])] : @"↑ 上传 —";
+    self.down.stringValue = rate ? [@"下载  " stringByAppendingString:speed([rate[0] doubleValue])] : @"下载  等待采样";
+    self.up.stringValue = rate ? [@"上传  " stringByAppendingString:speed([rate[1] doubleValue])] : @"上传  等待采样";
     NSNumber *time = values[@"time"];
     [self.history addObject:rate ? [@[time] arrayByAddingObjectsFromArray:rate] : @[time]];
     while (self.history.count && time.doubleValue - [self.history.firstObject.firstObject doubleValue] > rateHistoryDuration) {
@@ -402,20 +677,26 @@ static double ratePlotLimit(NSArray<NSArray *> *points) {
     [self.graph setNeedsDisplay:YES];
 }
 - (void)showApps:(NSArray *)apps {
-    self.rankTitle.stringValue = !apps ? @"主进程内存 · 正在采样" :
-        apps.count ? @"主进程内存 · 前 5 个可读应用" : @"主进程内存 · 暂无可读数据";
-    double maxBytes = [apps.firstObject[@"bytes"] doubleValue];
+    self.rankStatus.hidden = apps.count > 0;
+    self.rankStatus.stringValue = apps ? @"暂无可读数据" : @"正在采样…";
+    double scale = roundedScale(MAX(1e9, [apps.firstObject[@"bytes"] doubleValue]));
     for (NSUInteger i=0; i<self.rows.count; i++) {
-        NSView *row = self.rows[i];
+        UsageBarView *row = self.rows[i];
+        NSTextField *name = (NSTextField *)row.subviews[1];
         row.hidden = i >= apps.count;
-        if (row.hidden) continue;
+        if (row.hidden) {
+            name.toolTip = nil;
+            continue;
+        }
         NSRunningApplication *app = apps[i][@"app"];
         double bytes = [apps[i][@"bytes"] doubleValue];
+        row.fraction = bytes / scale;
         ((NSImageView *)row.subviews[0]).image = app.icon;
-        ((NSTextField *)row.subviews[1]).stringValue = app.localizedName ?: app.bundleIdentifier ?: @"应用";
+        name.stringValue = app.localizedName ?: app.bundleIdentifier ?: @"应用";
+        CGFloat available = NSWidth([name.cell drawingRectForBounds:name.bounds]);
+        name.toolTip = name.attributedStringValue.size.width > available ? name.stringValue : nil;
         ((NSTextField *)row.subviews[2]).stringValue = bytes >= 1e9 ? capacity(bytes) :
             [NSString stringWithFormat:@"%.0f MB", bytes / 1e6];
-        ((NSProgressIndicator *)row.subviews[3]).doubleValue = bytes / maxBytes;
     }
 }
 @end
