@@ -1009,10 +1009,7 @@ static NSString *const panelAppearanceKey = @"panelAppearance";
 }
 - (void)systemWoke:(NSNotification *)note {
     [self clockChanged:note];
-    if (self.panel.visible) {
-        [self.monitor stop];
-        [self.monitor start];
-    }
+    if (self.panel.visible) [self.monitor restartAfterWake];
 }
 - (void)show:(id)sender {
     if (self.assertion) [self tick];

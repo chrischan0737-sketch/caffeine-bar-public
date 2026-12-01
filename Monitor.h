@@ -4,6 +4,7 @@
 - (instancetype)initWithFrame:(NSRect)frame inView:(NSView *)parent;
 - (void)start;
 - (void)pause;
+- (void)restartAfterWake;
 - (void)stop;
 @end
 

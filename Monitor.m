@@ -1,6 +1,8 @@
 #import "Monitor.h"
 #import "Hardware.h"
 #import <SystemConfiguration/SystemConfiguration.h>
+#import <IOKit/IOKitLib.h>
+#import <stddef.h>
 #import <mach/mach.h>
 #import <libproc.h>
 #import <sys/sysctl.h>
@@ -72,6 +74,64 @@ static NSArray *networkRates(NSDictionary *before, NSDictionary *after, double e
     return @[@(down / elapsed), @(up / elapsed)];
 }
 
+// AppleSMC key reads use an undocumented protocol over the IOKit user client.
+// TCMz is the CPU die hotspot on the verified 13-inch M2 MacBook Air.
+typedef struct {
+    uint32_t size;
+    uint32_t type;
+    uint8_t attributes;
+} SMCKeyInfo;
+
+typedef struct {
+    uint32_t key;
+    struct { uint8_t major, minor, build, reserved; uint16_t release; } version;
+    struct { uint16_t version, length; uint32_t cpu, gpu, memory; } limits;
+    SMCKeyInfo info;
+    uint8_t result;
+    uint8_t status;
+    uint8_t command;
+    uint32_t index;
+    uint8_t bytes[32];
+} SMCRequest;
+
+_Static_assert(sizeof(SMCRequest) == 80 && offsetof(SMCRequest, bytes) == 48,
+    "Unexpected AppleSMC request layout");
+
+static BOOL supportsCPUTemperature(void) {
+    char model[32] = {0};
+    size_t length = sizeof(model);
+    return sysctlbyname("hw.model", model, &length, NULL, 0) == 0 &&
+        length == sizeof("Mac14,2") && !memcmp(model, "Mac14,2", length);
+}
+
+static BOOL smcRead(io_connect_t connection, const SMCRequest *request, SMCRequest *response) {
+    size_t size = sizeof(*response);
+    return IOConnectCallStructMethod(connection, 2, request, sizeof(*request), response, &size) == KERN_SUCCESS &&
+        size == sizeof(*response) && response->result == 0;
+}
+
+static NSNumber *cpuTemperature(void) {
+    io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSMC"));
+    if (!service) return nil;
+    io_connect_t connection = IO_OBJECT_NULL;
+    kern_return_t result = IOServiceOpen(service, mach_task_self(), 0, &connection);
+    IOObjectRelease(service);
+    if (result != KERN_SUCCESS) return nil;
+
+    enum { SMCReadKey = 5, SMCReadKeyInfo = 9 };
+    SMCRequest request = {.key = 0x54434d7a, .command = SMCReadKeyInfo}; // TCMz
+    SMCRequest response = {0};
+    float celsius = NAN;
+    if (smcRead(connection, &request, &response) && response.info.type == 0x666c7420 && // "flt "
+        response.info.size == sizeof(celsius)) {
+        request.command = SMCReadKey;
+        request.info.size = response.info.size;
+        if (smcRead(connection, &request, &response)) memcpy(&celsius, response.bytes, sizeof(celsius));
+    }
+    IOServiceClose(connection);
+    return isfinite(celsius) && celsius > 0 && celsius <= 125 ? @(celsius) : nil;
+}
+
 @interface SampleSession : NSObject {
 @public
     host_cpu_load_info_data_t priorCPU;
@@ -82,6 +142,8 @@ static NSArray *networkRates(NSDictionary *before, NSDictionary *after, double e
 @property double timestamp;
 @property NSArray *disk;
 @property double diskTime;
+@property double temperatureTime;
+@property BOOL readsTemperature;
 @property BOOL cancelled;
 @property(nonatomic) BOOL busy;
 @end
@@ -124,6 +186,11 @@ static NSDictionary *overview(SampleSession *session) {
         session.diskTime = time;
     }
     if (session.disk) values[@"disk"] = session.disk;
+    if (session.readsTemperature && !session.cancelled &&
+        (!session.temperatureTime || time - session.temperatureTime >= 4.9)) {
+        session.temperatureTime = time;
+        values[@"cpuTemperature"] = cpuTemperature() ?: (id)NSNull.null;
+    }
     NSDictionary *network = networkCounters();
     double sampledAt = now();
     NSArray *route = networkRoute();
@@ -436,6 +503,7 @@ typedef NS_ENUM(NSUInteger, MonitorPage) {
 @property NSView *ranking;
 @property NSSegmentedControl *tabs;
 @property NSTextField *cpu;
+@property NSTextField *cpuTemperature;
 @property CPULoadBar *cpuBar;
 @property NSTextField *memory;
 @property NSTextField *disk;
@@ -494,6 +562,17 @@ typedef NS_ENUM(NSUInteger, MonitorPage) {
         CGFloat y = top - 50 - i*24;
         NSView *nameGroup = [[NSView alloc] initWithFrame:NSMakeRect(0,0,100,19)];
         label(nameGroup, NSMakeRect(0,0,62,19),13,NO).stringValue = names[i];
+        if (i == 0) {
+            self.cpuTemperature = label(nameGroup, NSMakeRect(33,1,67,17),11,YES);
+            self.cpuTemperature.font = [NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightRegular];
+            self.cpuTemperature.textColor = [NSColor colorWithName:nil dynamicProvider:^NSColor *(NSAppearance *appearance) {
+                BOOL dark = [[appearance bestMatchFromAppearancesWithNames:@[NSAppearanceNameAqua,
+                    NSAppearanceNameDarkAqua]] isEqualToString:NSAppearanceNameDarkAqua];
+                return [NSColor colorWithWhite:dark ? 1 : 0 alpha:0.72];
+            }];
+            self.cpuTemperature.hidden = !supportsCPUTemperature();
+            self.cpuTemperature.toolTip = @"CPU 芯片热点温度";
+        }
         if (i == 1) {
             self.pressure = label(nameGroup, NSMakeRect(34,1,66,17),11,NO);
             self.pressure.font = [NSFont systemFontOfSize:11 weight:NSFontWeightMedium];
@@ -631,8 +710,10 @@ typedef NS_ENUM(NSUInteger, MonitorPage) {
     }
 
     self.session = [SampleSession new];
-    if (next == MonitorPageOverview) [self prepareOverview];
-    else [self showApps:nil];
+    if (next == MonitorPageOverview) {
+        self.session.readsTemperature = !self.cpuTemperature.hidden;
+        [self prepareOverview];
+    } else [self showApps:nil];
     NSTimeInterval interval = next == MonitorPageOverview ? 1 : 5;
     __weak Monitor *weakSelf = self;
     self.timer = [NSTimer timerWithTimeInterval:interval repeats:YES block:^(NSTimer *timer) {
@@ -645,6 +726,7 @@ typedef NS_ENUM(NSUInteger, MonitorPage) {
 - (void)prepareOverview {
     [self.graph setNeedsDisplay:YES];
     self.cpu.stringValue = self.memory.stringValue = self.disk.stringValue = @"—";
+    self.cpuTemperature.stringValue = @"—";
     [self.cpuBar updateUsage:nil displayPercent:0];
     [self showMemoryPressure:0];
     self.memoryContext.stringValue = self.diskContext.stringValue = @"";
@@ -674,6 +756,13 @@ typedef NS_ENUM(NSUInteger, MonitorPage) {
 - (void)pause {
     self.running = NO;
     [self updateSampling];
+}
+- (void)restartAfterWake {
+    if (!self.running) return;
+    [self pause];
+    self.history = nil;
+    self.graph.points = nil;
+    [self start];
 }
 - (void)stop {
     [self pause];
@@ -710,6 +799,11 @@ typedef NS_ENUM(NSUInteger, MonitorPage) {
     NSInteger percent = lround(cpu.doubleValue * 100);
     [self.cpuBar updateUsage:cpu displayPercent:percent];
     self.cpu.stringValue = cpu ? [NSString stringWithFormat:@"%ld%%", (long)percent] : @"—";
+    id temperature = values[@"cpuTemperature"];
+    if (temperature) {
+        self.cpuTemperature.stringValue = temperature == NSNull.null ? @"—" :
+            [NSString stringWithFormat:@"%.0f °C", [temperature doubleValue]];
+    }
     NSArray *mem = values[@"memory"], *disk = values[@"disk"];
     double memoryTotal = [mem[1] doubleValue], diskTotal = [disk[1] doubleValue];
     double memoryUsed = [mem[0] doubleValue], diskAvailable = [disk[0] doubleValue];
