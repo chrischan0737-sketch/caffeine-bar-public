@@ -310,6 +310,13 @@ static NSColor *cpuLoadColor(NSInteger percent) {
 }
 @end
 
+@interface PanelSegmentedControl ()
+@property NSTimer *selectionAnimation;
+@property CGFloat displayedSegment;
+@property NSInteger visualSegment;
+- (NSRect)segmentRect:(NSInteger)segment inBounds:(NSRect)bounds;
+@end
+
 @interface PanelSegmentedCell : NSSegmentedCell
 @end
 
@@ -321,14 +328,19 @@ static NSColor *cpuLoadColor(NSInteger percent) {
 
     BOOL dark = [[view.effectiveAppearance bestMatchFromAppearancesWithNames:@[
         NSAppearanceNameAqua, NSAppearanceNameDarkAqua]] isEqualToString:NSAppearanceNameDarkAqua];
+    PanelSegmentedControl *control = (PanelSegmentedControl *)view;
     CGFloat segmentWidth = NSWidth(track) / self.segmentCount;
+    BOOL animatesSelection = control.reselectableSegment != NSNotFound;
+    NSInteger selection = animatesSelection ? control.visualSegment : self.selectedSegment;
+    if (selection >= 0) {
+        CGFloat position = animatesSelection ? control.displayedSegment : selection;
+        NSRect plate = NSOffsetRect([control segmentRect:0 inBounds:frame], segmentWidth * position, 0);
+        [[NSColor.whiteColor colorWithAlphaComponent:dark ? 0.14 : 0.32] setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(plate,2,2) xRadius:6 yRadius:6] fill];
+    }
     for (NSInteger i = 0; i < self.segmentCount; i++) {
-        NSRect segment = NSMakeRect(NSMinX(track) + segmentWidth * i, NSMinY(track), segmentWidth, NSHeight(track));
-        BOOL selected = [self isSelectedForSegment:i];
-        if (selected) {
-            [[NSColor.whiteColor colorWithAlphaComponent:dark ? 0.14 : 0.32] setFill];
-            [[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(segment,2,2) xRadius:6 yRadius:6] fill];
-        }
+        NSRect segment = [control segmentRect:i inBounds:frame];
+        BOOL selected = i == selection;
         NSString *title = [self labelForSegment:i];
         NSDictionary *attributes = @{
             NSFontAttributeName:[NSFont systemFontOfSize:13 weight:selected ? NSFontWeightSemibold : NSFontWeightRegular],
@@ -347,12 +359,54 @@ static NSColor *cpuLoadColor(NSInteger percent) {
     if (!(self = [super initWithFrame:frame])) return nil;
     self.cell = [PanelSegmentedCell new];
     self.segmentCount = labels.count;
+    self.reselectableSegment = NSNotFound;
     for (NSInteger i = 0; i < (NSInteger)labels.count; i++) [self setLabel:labels[i] forSegment:i];
     self.trackingMode = NSSegmentSwitchTrackingSelectOne;
     self.segmentDistribution = NSSegmentDistributionFillEqually;
     self.target = target;
     self.action = action;
     return self;
+}
+- (NSRect)segmentRect:(NSInteger)segment inBounds:(NSRect)bounds {
+    NSRect track = NSInsetRect(bounds,2,2);
+    CGFloat width = NSWidth(track) / self.segmentCount;
+    return NSMakeRect(NSMinX(track) + width * segment,NSMinY(track),width,NSHeight(track));
+}
+- (void)setSelectedSegment:(NSInteger)selectedSegment {
+    [super setSelectedSegment:selectedSegment];
+    if (self.reselectableSegment != NSNotFound) [self updateDisplayedSelection];
+}
+- (void)setShowsReselectablePreview:(BOOL)showsReselectablePreview {
+    _showsReselectablePreview = showsReselectablePreview;
+    [self updateDisplayedSelection];
+}
+- (void)updateDisplayedSelection {
+    NSInteger target = self.showsReselectablePreview ? self.reselectableSegment : self.selectedSegment;
+    if (target == self.visualSegment) return;
+    NSInteger previous = self.visualSegment;
+    self.visualSegment = target;
+    [self.selectionAnimation invalidate];
+    self.selectionAnimation = nil;
+    [self setNeedsDisplay:YES];
+    if (target < 0 || previous < 0 || !self.window.visible ||
+        NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) {
+        self.displayedSegment = target;
+        return;
+    }
+    CGFloat from = self.displayedSegment;
+    double started = now();
+    __weak PanelSegmentedControl *weakSelf = self;
+    self.selectionAnimation = [NSTimer timerWithTimeInterval:1.0/60 repeats:YES block:^(NSTimer *timer) {
+        PanelSegmentedControl *control = weakSelf;
+        double progress = MIN(1, (now() - started) / 0.18);
+        control.displayedSegment = target + (from - target) * pow(1 - progress,3);
+        [control setNeedsDisplay:YES];
+        if (progress >= 1 || !control) {
+            [timer invalidate];
+            control.selectionAnimation = nil;
+        }
+    }];
+    [NSRunLoop.mainRunLoop addTimer:self.selectionAnimation forMode:NSRunLoopCommonModes];
 }
 - (void)mouseDown:(NSEvent *)event {
     if (!self.enabled) return;
@@ -361,7 +415,8 @@ static NSColor *cpuLoadColor(NSInteger percent) {
     NSPoint point = [self convertPoint:release.locationInWindow fromView:nil];
     if (!NSPointInRect(point,self.bounds)) return;
     NSInteger segment = (NSInteger)((point.x - NSMinX(self.bounds)) / NSWidth(self.bounds) * self.segmentCount);
-    if (segment == self.selectedSegment || ![self isEnabledForSegment:segment]) return;
+    if (![self isEnabledForSegment:segment]) return;
+    if (segment == self.selectedSegment && segment != self.reselectableSegment) return;
     self.selectedSegment = segment;
     [self setNeedsDisplay:YES];
     [self sendAction:self.action to:self.target];
@@ -550,7 +605,7 @@ typedef NS_ENUM(NSUInteger, MonitorPage) {
 - (void)start {
     if (self.running) return;
     self.running = YES;
-    self.history = [NSMutableArray array];
+    if (!self.history) self.history = [NSMutableArray array];
     self.graph.points = self.history;
     [self updateSampling];
 }
@@ -616,9 +671,12 @@ typedef NS_ENUM(NSUInteger, MonitorPage) {
     self.pressure.stringValue = critical ? @"压力严重" : warning ? @"压力偏高" : @"";
     self.pressure.textColor = critical ? NSColor.systemRedColor : NSColor.labelColor;
 }
-- (void)stop {
+- (void)pause {
     self.running = NO;
     [self updateSampling];
+}
+- (void)stop {
+    [self pause];
     self.history = nil;
     self.graph.points = nil;
     if (self.hardwareDetails && !self.hardwareDetails.hidden) [self hideHardware:nil];
