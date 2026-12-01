@@ -505,7 +505,7 @@ static NSString *const panelAppearanceKey = @"panelAppearance";
 @property(strong) PanelSegmentedControl *duration;
 @property NSInteger presetHours;
 @property(strong) NSTextField *deadlineSummary;
-@property(strong) NSTextField *durationLabel;
+@property BOOL durationUpdateFailed;
 @property(strong) NSTextField *detail;
 @property(strong) NSPopover *deadlinePopover;
 @property(nonatomic) BOOL deadlineEditing;
@@ -566,9 +566,9 @@ static NSString *const panelAppearanceKey = @"panelAppearance";
     [self.duration setAccessibilityLabel:@"保持唤醒时长"];
     self.presetHours = [NSUserDefaults.standardUserDefaults integerForKey:@"hours"] == 8 ? 8 : 6;
     [body addSubview:self.duration];
-    self.durationLabel = [NSTextField labelWithString:@"持续时长"];
-    self.durationLabel.frame = NSMakeRect(20,332,107,19);
-    [body addSubview:self.durationLabel];
+    NSTextField *durationLabel = [NSTextField labelWithString:@"持续时长"];
+    durationLabel.frame = NSMakeRect(20,332,107,19);
+    [body addSubview:durationLabel];
     self.deadlineSummary = [NSTextField labelWithString:@""];
     self.deadlineSummary.frame = NSMakeRect(135,308,273,16);
     self.deadlineSummary.alignment = NSTextAlignmentRight;
@@ -710,9 +710,12 @@ static NSString *const panelAppearanceKey = @"panelAppearance";
 }
 - (void)openDeadlineEditor:(id)sender {
     if (self.deadlineEditing) return;
-    if (self.assertion && self.remainingTime <= 0) [self stop];
     self.deadlineOperationError = nil;
-    NSDate *initial = self.absoluteDeadline ?: self.pendingDeadline ?: self.lastConfirmedDeadline ?: tomorrowAtNine(NSDate.date);
+    NSDate *now = NSDate.date;
+    NSDate *initial = self.absoluteDeadline;
+    if ([initial timeIntervalSinceDate:now] <= 0) initial = self.pendingDeadline;
+    if ([initial timeIntervalSinceDate:now] <= 0) initial = self.lastConfirmedDeadline;
+    if ([initial timeIntervalSinceDate:now] <= 0) initial = tomorrowAtNine(now);
     self.deadlineDate.dateValue = initial;
     NSDateComponents *time = [NSCalendar.autoupdatingCurrentCalendar
         components:NSCalendarUnitHour | NSCalendarUnitMinute fromDate:initial];
@@ -767,8 +770,9 @@ static NSString *const panelAppearanceKey = @"panelAppearance";
     if (![self validateDeadline]) return;
 
     NSDate *date = self.draftDeadline;
+    self.durationUpdateFailed = NO;
     if (self.assertion) {
-        if (![self activateFrom:continuousSeconds() durationEnd:0 deadline:date]) {
+        if (![self activateFrom:self.start durationEnd:0 deadline:date]) {
             self.deadlineOperationError = @"无法保持唤醒，请重试";
             [self validateDeadline];
             return;
@@ -860,17 +864,25 @@ static NSString *const panelAppearanceKey = @"panelAppearance";
         [self reflectDurationSelection];
         return;
     }
+    self.durationUpdateFailed = NO;
     if (self.assertion && self.remainingTime <= 0) [self stop];
-    NSInteger previous = self.presetHours;
-    self.presetHours = selection == DurationSegmentEightHours ? 8 : 6;
-    if (self.assertion && !self.absoluteDeadline && ![self applyFrom:self.start]) {
-        self.presetHours = previous;
-        [self reflectDurationSelection];
-        return;
+
+    NSInteger hours = selection == DurationSegmentEightHours ? 8 : 6;
+    NSTimeInterval newEnd = self.start + hours * 3600;
+    BOOL endSession = self.assertion && newEnd <= continuousSeconds();
+    if (self.assertion && !endSession && ![self activateFrom:self.start durationEnd:newEnd deadline:nil]) {
+        endSession = newEnd <= continuousSeconds();
+        if (!endSession) {
+            self.durationUpdateFailed = YES;
+            [self refresh];
+            return;
+        }
     }
+    self.presetHours = hours;
     self.pendingDeadline = nil;
-    [NSUserDefaults.standardUserDefaults setInteger:self.hours forKey:@"hours"];
-    [self refresh];
+    [NSUserDefaults.standardUserDefaults setInteger:hours forKey:@"hours"];
+    if (endSession) [self stop];
+    else [self refresh];
 }
 - (NSTimeInterval)remainingTime {
     return self.absoluteDeadline ? self.absoluteDeadline.timeIntervalSinceNow : self.end - continuousSeconds();
@@ -934,9 +946,11 @@ static NSString *const panelAppearanceKey = @"panelAppearance";
     self.end = 0;
     self.absoluteDeadline = nil;
     self.deadlineRenewalPending = NO;
+    self.durationUpdateFailed = NO;
     [self refresh];
 }
 - (void)toggle:(id)sender {
+    self.durationUpdateFailed = NO;
     if (self.assertion && self.remainingTime > 0) {
         [self stop];
         return;
@@ -960,10 +974,7 @@ static NSString *const panelAppearanceKey = @"panelAppearance";
     self.power.state = on ? NSControlStateValueOn : NSControlStateValueOff;
     self.power.toolTip = @"防止 Mac 因空闲而睡眠";
     self.heading.stringValue = on ? @"正在保持唤醒" : @"防睡眠已关闭";
-    self.durationLabel.stringValue = self.absoluteDeadline ?
-        [NSString stringWithFormat:@"默认 %ld 小时", self.hours] : @"持续时长";
     [self reflectDurationSelection];
-    self.duration.toolTip = self.absoluteDeadline ? @"设置下次启动的默认时长" : nil;
     NSString *status = @"已关闭";
     if (on) {
         NSTimeInterval remaining = self.remainingTime;
@@ -979,8 +990,9 @@ static NSString *const panelAppearanceKey = @"panelAppearance";
     }
     if (self.deadlineEditing) [self validateDeadline];
     BOOL expiredSelection = self.pendingDeadline && self.pendingDeadline.timeIntervalSinceNow <= 0;
-    self.detail.stringValue = on ? status : expiredSelection ?
-        @"截止时间已过，请重新选择" : @"Mac 按系统设置睡眠";
+    self.detail.stringValue = on ?
+        (self.durationUpdateFailed ? [status stringByAppendingString:@" · 时长更新失败"] : status) :
+        expiredSelection ? @"截止时间已过，请重新选择" : @"Mac 按系统设置睡眠";
     NSImage *image = [NSImage imageWithSystemSymbolName:on ? @"cup.and.saucer.fill" : @"cup.and.saucer" accessibilityDescription:@"咖啡因"];
     image.template = YES;
     self.symbol.image = image;
