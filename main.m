@@ -338,9 +338,10 @@ static NSPoint panelOrigin(NSSize size, NSRect visible, NSRect anchor) {
     [self updateDays];
 }
 - (void)selectDay:(DeadlineDayButton *)sender {
+    BOOL changed = ![NSCalendar.autoupdatingCurrentCalendar isDate:sender.date inSameDayAsDate:self.dateValue];
     self.dateValue = sender.date;
     [self focusSelectionWithRing:NSApp.currentEvent.type == NSEventTypeKeyDown];
-    self.selectionChanged();
+    if (changed) self.selectionChanged();
 }
 - (void)moveSelectionBy:(NSInteger)offset {
     self.dateValue = [NSCalendar.autoupdatingCurrentCalendar dateByAddingUnit:NSCalendarUnitDay
@@ -398,6 +399,8 @@ static NSInteger timeValue(NSString *text, NSInteger maximum) {
 @interface DeadlineTimeField : NSTextField <NSTextFieldDelegate>
 @property NSInteger maximum;
 @property(copy) void (^valueChanged)(void);
+@property(copy) NSDictionary<NSAttributedStringKey,id> *originalSelectionStyle;
+@property BOOL keyboardFocus;
 - (NSInteger)timeValue;
 - (void)setTimeValue:(NSInteger)value;
 @end
@@ -417,15 +420,49 @@ static NSInteger timeValue(NSString *text, NSInteger maximum) {
 - (void)mouseDown:(NSEvent *)event {
     [self selectText:nil];
 }
+- (void)selectText:(id)sender {
+    [super selectText:sender];
+    [self updateEditorFocus];
+}
+- (BOOL)becomeFirstResponder {
+    BOOL focused = [super becomeFirstResponder];
+    if (focused) [self updateEditorFocus];
+    return focused;
+}
+- (void)updateEditorFocus {
+    NSTextView *editor = (NSTextView *)self.currentEditor;
+    if (!editor) return;
+
+    // The window shares this field editor with other text fields.
+    if (!self.originalSelectionStyle) self.originalSelectionStyle = editor.selectedTextAttributes;
+    self.keyboardFocus = NSApp.currentEvent.type != NSEventTypeLeftMouseDown;
+    editor.selectedTextAttributes = self.keyboardFocus ?
+        @{NSBackgroundColorAttributeName:NSColor.clearColor, NSForegroundColorAttributeName:NSColor.labelColor} :
+        self.originalSelectionStyle;
+    [self setNeedsDisplay:YES];
+}
+- (void)drawRect:(NSRect)dirtyRect {
+    [super drawRect:dirtyRect];
+    if (!self.keyboardFocus || !self.currentEditor) return;
+
+    [NSColor.controlAccentColor setFill];
+    CGFloat bottom = self.isFlipped ? NSMaxY(self.bounds)-2.5 : NSMinY(self.bounds)+1;
+    NSRect underline = NSMakeRect(NSMidX(self.bounds)-8.5,bottom,17,1.5);
+    [[NSBezierPath bezierPathWithRoundedRect:underline xRadius:0.75 yRadius:0.75] fill];
+}
 - (void)textDidChange:(NSNotification *)notification {
     [super textDidChange:notification];
     self.valueChanged();
 }
 - (void)textDidEndEditing:(NSNotification *)notification {
+    NSTextView *editor = notification.object;
+    if (self.originalSelectionStyle) editor.selectedTextAttributes = self.originalSelectionStyle;
+    self.originalSelectionStyle = nil;
+    self.keyboardFocus = NO;
+    [self setNeedsDisplay:YES];
     [super textDidEndEditing:notification];
     NSInteger value = timeValue(self.stringValue,self.maximum);
     if (value >= 0) [self setTimeValue:value];
-    self.valueChanged();
 }
 - (void)adjustBy:(NSInteger)amount {
     NSInteger value = MAX(0,self.timeValue);
@@ -476,6 +513,8 @@ static NSString *const panelAppearanceKey = @"panelAppearance";
 @property(strong) DeadlineTimeField *deadlineHour;
 @property(strong) DeadlineTimeField *deadlineMinute;
 @property(strong) NSDate *lastConfirmedDeadline;
+@property(strong) NSDate *pendingDeadline;
+@property(copy) NSString *deadlineOperationError;
 @property(strong) NSTextField *deadlineMessage;
 @property(strong) NSButton *deadlineConfirm;
 @property(strong) NSTimer *editorTimer;
@@ -598,25 +637,29 @@ static NSString *const panelAppearanceKey = @"panelAppearance";
     [self refresh];
 }
 - (void)buildDeadlinePopover {
-    NSSize size = NSMakeSize(224,260);
+    NSSize size = NSMakeSize(224,272);
     CGFloat left = 12, right = size.width - left, width = right - left;
     NSView *content = [[NSView alloc] initWithFrame:(NSRect){NSZeroPoint,size}];
     __weak CaffeineBar *weakSelf = self;
-    void (^validate)(void) = ^{ [weakSelf validateDeadline]; };
+    void (^validateEditedInput)(void) = ^{
+        weakSelf.deadlineOperationError = nil;
+        [weakSelf validateDeadline];
+    };
 
-    self.deadlineDate = [[DeadlineCalendar alloc] initWithFrame:NSMakeRect(left,74,width,178)];
-    self.deadlineDate.selectionChanged = validate;
+    CGFloat timeRowY = 54;
+    self.deadlineDate = [[DeadlineCalendar alloc] initWithFrame:NSMakeRect(left,timeRowY+32,width,178)];
+    self.deadlineDate.selectionChanged = validateEditedInput;
     [content addSubview:self.deadlineDate];
-    NSBox *divider = [[NSBox alloc] initWithFrame:NSMakeRect(left,70,width,1)];
+    NSBox *divider = [[NSBox alloc] initWithFrame:NSMakeRect(left,timeRowY+28,width,1)];
     divider.boxType = NSBoxSeparator;
     [content addSubview:divider];
 
     NSTextField *label = [NSTextField labelWithString:@"截止时间"];
-    label.frame = NSMakeRect(left,44,76,20);
+    label.frame = NSMakeRect(left,timeRowY+2,76,20);
     label.font = [NSFont systemFontOfSize:13 weight:NSFontWeightMedium];
     [content addSubview:label];
 
-    DeadlineTimeBackground *time = [[DeadlineTimeBackground alloc] initWithFrame:NSMakeRect(right-64,42,64,26)];
+    DeadlineTimeBackground *time = [[DeadlineTimeBackground alloc] initWithFrame:NSMakeRect(right-64,timeRowY,64,26)];
     [content addSubview:time];
     NSFont *digits = [NSFont monospacedDigitSystemFontOfSize:14 weight:NSFontWeightMedium];
     time.font = digits;
@@ -634,9 +677,9 @@ static NSString *const panelAppearanceKey = @"panelAppearance";
         field.bordered = NO;
         field.bezeled = NO;
         field.drawsBackground = NO;
-        field.focusRingType = NSFocusRingTypeExterior;
+        field.focusRingType = NSFocusRingTypeNone;
         field.cell.scrollable = YES;
-        field.valueChanged = validate;
+        field.valueChanged = validateEditedInput;
         [time addSubview:field];
     }
     self.deadlineHour.nextKeyView = self.deadlineMinute;
@@ -644,7 +687,7 @@ static NSString *const panelAppearanceKey = @"panelAppearance";
     self.deadlineMessage = [NSTextField labelWithString:@""];
     self.deadlineMessage.font = [NSFont systemFontOfSize:11];
     self.deadlineMessage.textColor = NSColor.systemRedColor;
-    self.deadlineMessage.frame = NSMakeRect(left,31,width,15);
+    self.deadlineMessage.frame = NSMakeRect(left,timeRowY-19,width,15);
     [content addSubview:self.deadlineMessage];
 
     NSButton *cancel = [NSButton buttonWithTitle:@"取消" target:self action:@selector(cancelDeadline:)];
@@ -668,7 +711,8 @@ static NSString *const panelAppearanceKey = @"panelAppearance";
 - (void)openDeadlineEditor:(id)sender {
     if (self.deadlineEditing) return;
     if (self.assertion && self.remainingTime <= 0) [self stop];
-    NSDate *initial = self.absoluteDeadline ?: self.lastConfirmedDeadline ?: tomorrowAtNine(NSDate.date);
+    self.deadlineOperationError = nil;
+    NSDate *initial = self.absoluteDeadline ?: self.pendingDeadline ?: self.lastConfirmedDeadline ?: tomorrowAtNine(NSDate.date);
     self.deadlineDate.dateValue = initial;
     NSDateComponents *time = [NSCalendar.autoupdatingCurrentCalendar
         components:NSCalendarUnitHour | NSCalendarUnitMinute fromDate:initial];
@@ -694,6 +738,7 @@ static NSString *const panelAppearanceKey = @"panelAppearance";
     self.editorTimer = nil;
     if (self.panel.visible && !self.panel.keyWindow) [self.panel makeKeyWindow];
     self.deadlineEditing = NO;
+    self.deadlineOperationError = nil;
     self.duration.showsReselectablePreview = NO;
 }
 - (void)cancelDeadline:(id)sender {
@@ -711,18 +756,28 @@ static NSString *const panelAppearanceKey = @"panelAppearance";
     NSDate *date = self.draftDeadline;
     BOOL valid = date.timeIntervalSinceNow > 0;
     self.deadlineConfirm.enabled = valid;
-    self.deadlineMessage.stringValue = !date ? @"请选择有效的本地时间" : valid ? @"" : @"请选择未来时间";
+    NSString *inputError = !date ? @"请选择有效的本地时间" : valid ? @"" : @"请选择未来时间";
+    self.deadlineMessage.stringValue = self.deadlineOperationError ?: inputError;
     return valid;
 }
 - (void)confirmDeadline:(id)sender {
     [self.deadlineHour.window makeFirstResponder:nil];
+    self.deadlineOperationError = nil;
+    if (self.assertion && self.remainingTime <= 0) [self stop];
     if (![self validateDeadline]) return;
+
     NSDate *date = self.draftDeadline;
-    if (![self activateFrom:continuousSeconds() durationEnd:0 deadline:date]) {
-        self.deadlineMessage.stringValue = @"无法保持唤醒，请重试";
-        return;
+    if (self.assertion) {
+        if (![self activateFrom:continuousSeconds() durationEnd:0 deadline:date]) {
+            self.deadlineOperationError = @"无法保持唤醒，请重试";
+            [self validateDeadline];
+            return;
+        }
+    } else {
+        self.pendingDeadline = date;
     }
     self.lastConfirmedDeadline = date;
+    [self refresh];
     [self.deadlinePopover close];
 }
 - (PanelAppearance)appearancePreference {
@@ -790,12 +845,13 @@ static NSString *const panelAppearanceKey = @"panelAppearance";
     return self.presetHours;
 }
 - (void)reflectDurationSelection {
-    DurationSegment selection = self.absoluteDeadline ? DurationSegmentCustom :
+    NSDate *selectedDeadline = self.absoluteDeadline ?: self.pendingDeadline;
+    DurationSegment selection = selectedDeadline ? DurationSegmentCustom :
         self.hours == 8 ? DurationSegmentEightHours : DurationSegmentSixHours;
     if (self.duration.selectedSegment != selection) self.duration.selectedSegment = selection;
-    self.deadlineSummary.hidden = !self.absoluteDeadline;
-    self.deadlineSummary.stringValue = self.absoluteDeadline ?
-        [@"截止时间　" stringByAppendingString:localDeadlineDescription(self.absoluteDeadline, NSDate.date)] : @"";
+    self.deadlineSummary.hidden = !selectedDeadline;
+    self.deadlineSummary.stringValue = selectedDeadline ?
+        [@"截止时间　" stringByAppendingString:localDeadlineDescription(selectedDeadline, NSDate.date)] : @"";
 }
 - (void)choose:(id)sender {
     DurationSegment selection = self.duration.selectedSegment;
@@ -812,6 +868,7 @@ static NSString *const panelAppearanceKey = @"panelAppearance";
         [self reflectDurationSelection];
         return;
     }
+    self.pendingDeadline = nil;
     [NSUserDefaults.standardUserDefaults setInteger:self.hours forKey:@"hours"];
     [self refresh];
 }
@@ -838,11 +895,13 @@ static NSString *const panelAppearanceKey = @"panelAppearance";
     NSTimeInterval remaining = deadline ? deadline.timeIntervalSinceNow : end - continuousSeconds();
     if (remaining <= 0 || ![self replaceAssertionFor:deadline ? deadlineAssertionTimeout(remaining) : remaining]) {
         [self refresh];
-        if (!self.panel.visible) [self show:nil];
-        NSString *failure = @"设置失败，请再试一次";
-        self.power.toolTip = failure;
-        NSAccessibilityPostNotificationWithUserInfo(self.power, NSAccessibilityAnnouncementRequestedNotification,
-            @{NSAccessibilityAnnouncementKey:failure, NSAccessibilityPriorityKey:@(NSAccessibilityPriorityHigh)});
+        if (!self.deadlineEditing) {
+            if (!self.panel.visible) [self show:nil];
+            NSString *failure = @"设置失败，请再试一次";
+            self.power.toolTip = failure;
+            NSAccessibilityPostNotificationWithUserInfo(self.power, NSAccessibilityAnnouncementRequestedNotification,
+                @{NSAccessibilityAnnouncementKey:failure, NSAccessibilityPriorityKey:@(NSAccessibilityPriorityHigh)});
+        }
         return NO;
     }
     self.start = start;
@@ -878,11 +937,22 @@ static NSString *const panelAppearanceKey = @"panelAppearance";
     [self refresh];
 }
 - (void)toggle:(id)sender {
-    NSTimeInterval now = continuousSeconds();
-    if (self.assertion && self.remainingTime > 0) [self stop];
-    else {
-        if (self.assertion) [self stop];
-        [self applyFrom:now];
+    if (self.assertion && self.remainingTime > 0) {
+        [self stop];
+        return;
+    }
+    if (self.assertion) [self stop];
+
+    NSDate *deadline = self.pendingDeadline;
+    if (!deadline) {
+        [self applyFrom:continuousSeconds()];
+    } else if (deadline.timeIntervalSinceNow <= 0) {
+        [self refresh];
+        NSAccessibilityPostNotificationWithUserInfo(self.power, NSAccessibilityAnnouncementRequestedNotification,
+            @{NSAccessibilityAnnouncementKey:self.detail.stringValue,
+              NSAccessibilityPriorityKey:@(NSAccessibilityPriorityHigh)});
+    } else if ([self activateFrom:continuousSeconds() durationEnd:0 deadline:deadline]) {
+        self.pendingDeadline = nil;
     }
 }
 - (void)refresh {
@@ -908,7 +978,9 @@ static NSString *const panelAppearanceKey = @"panelAppearance";
         }
     }
     if (self.deadlineEditing) [self validateDeadline];
-    self.detail.stringValue = on ? status : @"Mac 按系统设置睡眠";
+    BOOL expiredSelection = self.pendingDeadline && self.pendingDeadline.timeIntervalSinceNow <= 0;
+    self.detail.stringValue = on ? status : expiredSelection ?
+        @"截止时间已过，请重新选择" : @"Mac 按系统设置睡眠";
     NSImage *image = [NSImage imageWithSystemSymbolName:on ? @"cup.and.saucer.fill" : @"cup.and.saucer" accessibilityDescription:@"咖啡因"];
     image.template = YES;
     self.symbol.image = image;
