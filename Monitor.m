@@ -350,32 +350,57 @@ static NSColor *cpuLoadColor(NSInteger percent) {
     return NSColor.systemGreenColor;
 }
 
-@interface CPULoadBar : NSView
-@property(nonatomic, readonly) NSNumber *usage;
-@property(nonatomic, readonly) NSInteger displayPercent;
-- (void)updateUsage:(NSNumber *)usage displayPercent:(NSInteger)percent;
+@interface CPUResourceBar : NSView
+@property(nonatomic, readonly) NSNumber *fraction;
+@property(nonatomic, readonly) NSColor *fillColor;
+- (void)updateFraction:(NSNumber *)fraction fillColor:(NSColor *)color;
 @end
 
-@implementation CPULoadBar
-- (void)updateUsage:(NSNumber *)usage displayPercent:(NSInteger)percent {
-    _usage = usage;
-    _displayPercent = percent;
+@implementation CPUResourceBar
+- (void)updateFraction:(NSNumber *)fraction fillColor:(NSColor *)color {
+    _fraction = fraction;
+    _fillColor = color;
+    [self setNeedsDisplay:YES];
+}
+- (void)viewDidChangeEffectiveAppearance {
+    [super viewDidChangeEffectiveAppearance];
     [self setNeedsDisplay:YES];
 }
 - (void)drawRect:(NSRect)dirtyRect {
-    if (!self.usage) return;
+    if (!self.fraction) return;
     const CGFloat length = 104, height = 6;
     NSRect track = NSMakeRect(NSMaxX(self.bounds)-length-2,NSMidY(self.bounds)-height/2,length,height);
     [[NSColor.labelColor colorWithAlphaComponent:0.12] setFill];
     [[NSBezierPath bezierPathWithRoundedRect:track xRadius:3 yRadius:3] fill];
-    double usage = self.usage.doubleValue;
-    track.size.width *= MIN(1, MAX(0, usage));
+    track.size.width *= MIN(1, MAX(0, self.fraction.doubleValue));
     if (NSWidth(track) <= 0) return;
-    [cpuLoadColor(self.displayPercent) setFill];
+    [self.fillColor setFill];
     CGFloat radius = MIN(3, NSWidth(track)/2);
     [[NSBezierPath bezierPathWithRoundedRect:track xRadius:radius yRadius:radius] fill];
 }
 @end
+
+static NSColor *cpuTemperatureColor(NSInteger degrees) {
+    if (degrees >= 60 && degrees < 75) {
+        return [NSColor colorWithName:nil dynamicProvider:^NSColor *(NSAppearance *appearance) {
+            BOOL dark = [[appearance bestMatchFromAppearancesWithNames:@[NSAppearanceNameAqua,
+                NSAppearanceNameDarkAqua]] isEqualToString:NSAppearanceNameDarkAqua];
+            return dark ? NSColor.systemYellowColor :
+                [NSColor colorWithSRGBRed:0.32 green:0.28 blue:0 alpha:1];
+        }];
+    }
+    NSColor *base = cpuLoadColor(degrees >= 75 ? 80 : 0);
+    NSColor *tint = degrees >= 75 ? NSColor.systemOrangeColor : NSColor.systemTealColor;
+    return [NSColor colorWithName:nil dynamicProvider:^NSColor *(NSAppearance *appearance) {
+        __block NSColor *color;
+        [appearance performAsCurrentDrawingAppearance:^{
+            NSColor *resolvedBase = [base colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+            NSColor *resolvedTint = [tint colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+            color = [resolvedBase blendedColorWithFraction:0.22 ofColor:resolvedTint] ?: base;
+        }];
+        return color;
+    }];
+}
 
 @interface PanelSegmentedControl ()
 @property NSTimer *selectionAnimation;
@@ -504,7 +529,8 @@ typedef NS_ENUM(NSUInteger, MonitorPage) {
 @property NSSegmentedControl *tabs;
 @property NSTextField *cpu;
 @property NSTextField *cpuTemperature;
-@property CPULoadBar *cpuBar;
+@property CPUResourceBar *cpuTemperatureBar;
+@property CPUResourceBar *cpuBar;
 @property NSTextField *memory;
 @property NSTextField *disk;
 @property NSTextField *memoryContext;
@@ -556,24 +582,43 @@ typedef NS_ENUM(NSUInteger, MonitorPage) {
     [details setFrameOrigin:NSMakePoint(width - NSWidth(details.frame), top-19)];
     [self.summary addSubview:details];
 
-    NSArray *names = @[@"CPU", @"内存", @"启动磁盘"];
+    NSView *cpuRow = [[NSView alloc] initWithFrame:NSMakeRect(0,top-50,width,19)];
+    [self.summary addSubview:cpuRow];
+    label(cpuRow, NSMakeRect(0,0,62,19),13,NO).stringValue = @"CPU";
+    NSFont *readingFont = [NSFont monospacedDigitSystemFontOfSize:13 weight:NSFontWeightSemibold];
+    self.cpu = label(cpuRow, NSMakeRect(0,0,0,19),13,NO);
+    self.cpu.font = readingFont;
+    self.cpu.alignment = NSTextAlignmentRight;
+    self.cpu.stringValue = @"100%";
+    CGFloat percentWidth = ceil(NSWidth([self.cpu frameForAlignmentRect:(NSRect){NSZeroPoint, self.cpu.intrinsicContentSize}]));
+    self.cpu.frame = NSMakeRect(width-percentWidth,0,percentWidth,19);
+    self.cpu.stringValue = @"—";
+
+    const CGFloat loadWidth = 106, loadGap = 5;
+    CGFloat loadX = NSMinX(self.cpu.frame) - loadGap - loadWidth;
+    self.cpuBar = [[CPUResourceBar alloc] initWithFrame:NSMakeRect(loadX,0,loadWidth,19)];
+    [self.cpuBar setAccessibilityElement:NO];
+    [cpuRow addSubview:self.cpuBar];
+
+    const CGFloat temperatureX = 57, temperatureWidth = 58;
+    self.cpuTemperatureBar = [[CPUResourceBar alloc] initWithFrame:NSMakeRect(temperatureX,0,loadWidth,19)];
+    [self.cpuTemperatureBar setAccessibilityElement:NO];
+    [cpuRow addSubview:self.cpuTemperatureBar];
+    self.cpuTemperature = label(cpuRow,
+        NSMakeRect(NSMaxX(self.cpuTemperatureBar.frame)+loadGap,0,temperatureWidth,19),13,NO);
+    self.cpuTemperature.font = readingFont;
+    self.cpuTemperature.toolTip = @"CPU 芯片热点温度";
+    self.cpuTemperature.hidden = !supportsCPUTemperature();
+    self.cpuTemperatureBar.hidden = self.cpuTemperature.hidden;
+    [self showCPUTemperature:nil];
+
+    NSArray *names = @[@"内存", @"启动磁盘"];
     NSMutableArray *values = [NSMutableArray array], *contexts = [NSMutableArray array];
-    for (NSInteger i=0; i<3; i++) {
-        CGFloat y = top - 50 - i*24;
+    for (NSInteger i=0; i<2; i++) {
+        CGFloat y = top - 74 - i*24;
         NSView *nameGroup = [[NSView alloc] initWithFrame:NSMakeRect(0,0,100,19)];
         label(nameGroup, NSMakeRect(0,0,62,19),13,NO).stringValue = names[i];
         if (i == 0) {
-            self.cpuTemperature = label(nameGroup, NSMakeRect(33,1,67,17),11,YES);
-            self.cpuTemperature.font = [NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightRegular];
-            self.cpuTemperature.textColor = [NSColor colorWithName:nil dynamicProvider:^NSColor *(NSAppearance *appearance) {
-                BOOL dark = [[appearance bestMatchFromAppearancesWithNames:@[NSAppearanceNameAqua,
-                    NSAppearanceNameDarkAqua]] isEqualToString:NSAppearanceNameDarkAqua];
-                return [NSColor colorWithWhite:dark ? 1 : 0 alpha:0.72];
-            }];
-            self.cpuTemperature.hidden = !supportsCPUTemperature();
-            self.cpuTemperature.toolTip = @"CPU 芯片热点温度";
-        }
-        if (i == 1) {
             self.pressure = label(nameGroup, NSMakeRect(34,1,66,17),11,NO);
             self.pressure.font = [NSFont systemFontOfSize:11 weight:NSFontWeightMedium];
             self.pressure.toolTip = @"macOS 报告可用内存吃紧";
@@ -588,14 +633,7 @@ typedef NS_ENUM(NSUInteger, MonitorPage) {
         context.font = [NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightRegular];
         context.textColor = NSColor.labelColor;
         context.lineBreakMode = NSLineBreakByTruncatingTail;
-        NSView *rightColumn = context;
-        if (i == 0) {
-            self.cpuBar = [CPULoadBar new];
-            [self.cpuBar setAccessibilityElement:NO];
-            [self.cpuBar.heightAnchor constraintEqualToConstant:19].active = YES;
-            rightColumn = self.cpuBar;
-        }
-        NSStackView *row = [NSStackView stackViewWithViews:@[nameGroup, value, rightColumn]];
+        NSStackView *row = [NSStackView stackViewWithViews:@[nameGroup, value, context]];
         row.orientation = NSUserInterfaceLayoutOrientationHorizontal;
         row.alignment = NSLayoutAttributeCenterY;
         row.spacing = 10;
@@ -604,21 +642,19 @@ typedef NS_ENUM(NSUInteger, MonitorPage) {
             [nameGroup.widthAnchor constraintEqualToConstant:100],
             [nameGroup.heightAnchor constraintEqualToConstant:19],
             [value.widthAnchor constraintEqualToConstant:111],
-            [rightColumn.widthAnchor constraintEqualToConstant:width - 231]
+            [context.widthAnchor constraintEqualToConstant:width - 231]
         ]];
-        if (i > 0) {
-            UsageBarView *bar = [[UsageBarView alloc] initWithFrame:NSMakeRect(0,y-5,width,5)];
-            bar.showsTrack = YES;
-            [bar setAccessibilityElement:NO];
-            [self.summary addSubview:bar];
-            if (i == 1) self.memoryBar = bar; else self.diskBar = bar;
-        }
+        UsageBarView *bar = [[UsageBarView alloc] initWithFrame:NSMakeRect(0,y-5,width,5)];
+        bar.showsTrack = YES;
+        [bar setAccessibilityElement:NO];
+        [self.summary addSubview:bar];
+        if (i == 0) self.memoryBar = bar; else self.diskBar = bar;
         [self.summary addSubview:row];
         [values addObject:value];
         [contexts addObject:context];
     }
-    self.cpu = values[0]; self.memory = values[1]; self.disk = values[2];
-    self.memoryContext = contexts[1]; self.diskContext = contexts[2];
+    self.memory = values[0]; self.disk = values[1];
+    self.memoryContext = contexts[0]; self.diskContext = contexts[1];
     NSBox *networkRule = [[NSBox alloc] initWithFrame:NSMakeRect(0,100,width,1)];
     networkRule.boxType = NSBoxSeparator;
     [self.summary addSubview:networkRule];
@@ -726,8 +762,8 @@ typedef NS_ENUM(NSUInteger, MonitorPage) {
 - (void)prepareOverview {
     [self.graph setNeedsDisplay:YES];
     self.cpu.stringValue = self.memory.stringValue = self.disk.stringValue = @"—";
-    self.cpuTemperature.stringValue = @"—";
-    [self.cpuBar updateUsage:nil displayPercent:0];
+    [self showCPUTemperature:nil];
+    [self.cpuBar updateFraction:nil fillColor:nil];
     [self showMemoryPressure:0];
     self.memoryContext.stringValue = self.diskContext.stringValue = @"";
     self.memoryBar.fraction = self.diskBar.fraction = 0;
@@ -794,16 +830,21 @@ typedef NS_ENUM(NSUInteger, MonitorPage) {
         });
     });
 }
+- (void)showCPUTemperature:(NSNumber *)temperature {
+    NSNumber *degrees = temperature ? @(lround(temperature.doubleValue)) : nil;
+    self.cpuTemperature.stringValue = degrees ? [NSString stringWithFormat:@"%@ °C", degrees] : @"—";
+    // Preserve the 30–100 °C scale. The shared renderer clamps readings at both endpoints.
+    NSNumber *fraction = degrees ? @((degrees.doubleValue - 30) / (100 - 30)) : nil;
+    [self.cpuTemperatureBar updateFraction:fraction
+        fillColor:degrees ? cpuTemperatureColor(degrees.integerValue) : nil];
+}
 - (void)showOverview:(NSDictionary *)values {
     NSNumber *cpu = values[@"cpu"];
     NSInteger percent = lround(cpu.doubleValue * 100);
-    [self.cpuBar updateUsage:cpu displayPercent:percent];
+    [self.cpuBar updateFraction:cpu fillColor:cpuLoadColor(percent)];
     self.cpu.stringValue = cpu ? [NSString stringWithFormat:@"%ld%%", (long)percent] : @"—";
     id temperature = values[@"cpuTemperature"];
-    if (temperature) {
-        self.cpuTemperature.stringValue = temperature == NSNull.null ? @"—" :
-            [NSString stringWithFormat:@"%.0f °C", [temperature doubleValue]];
-    }
+    if (temperature) [self showCPUTemperature:temperature == NSNull.null ? nil : temperature];
     NSArray *mem = values[@"memory"], *disk = values[@"disk"];
     double memoryTotal = [mem[1] doubleValue], diskTotal = [disk[1] doubleValue];
     double memoryUsed = [mem[0] doubleValue], diskAvailable = [disk[0] doubleValue];
