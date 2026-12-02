@@ -217,6 +217,54 @@ static NSArray *appMemory(NSArray<NSRunningApplication *> *apps) {
     return [rows subarrayWithRange:NSMakeRange(0, MIN(5, rows.count))];
 }
 
+// Icon Services can retain the current icon style for the lifetime of a process.
+int WriteRankingIcons(NSArray<NSString *> *paths) {
+    NSMutableDictionary<NSString *, NSData *> *icons = [NSMutableDictionary dictionary];
+    for (NSString *path in paths) {
+        NSImage *source = [NSWorkspace.sharedWorkspace iconForFile:path];
+        NSSize size = NSMakeSize(42, 42);
+        NSImage *snapshot = [[NSImage alloc] initWithSize:size];
+        [snapshot lockFocus];
+        [source drawInRect:NSMakeRect(0, 0, size.width, size.height)];
+        [snapshot unlockFocus];
+        NSBitmapImageRep *bitmap = [NSBitmapImageRep imageRepWithData:snapshot.TIFFRepresentation];
+        NSData *png = [bitmap representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+        if (png) icons[path] = png;
+    }
+    NSData *data = [NSPropertyListSerialization dataWithPropertyList:icons
+        format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
+    return data && [NSFileHandle.fileHandleWithStandardOutput writeData:data error:nil] ? 0 : 1;
+}
+
+static NSDictionary<NSString *, NSData *> *rankingIcons(NSArray *rows) {
+    NSMutableArray<NSString *> *arguments = [NSMutableArray arrayWithObject:@"--read-ranking-icons"];
+    for (NSDictionary *row in rows) {
+        NSRunningApplication *app = row[@"app"];
+        NSString *path = app.bundleURL.path;
+        if (path.length) [arguments addObject:path];
+    }
+    if (arguments.count == 1) return nil;
+
+    // A fresh, short-lived reader sees the system style even when the panel has its own appearance.
+    NSTask *reader = [NSTask new];
+    reader.executableURL = NSBundle.mainBundle.executableURL;
+    reader.arguments = arguments;
+    NSPipe *output = [NSPipe pipe];
+    reader.standardOutput = output;
+    reader.standardError = NSFileHandle.fileHandleWithNullDevice;
+    if (![reader launchAndReturnError:nil]) return nil;
+    dispatch_block_t timeout = dispatch_block_create(0, ^{
+        if (reader.running) [reader terminate];
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC),
+        dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), timeout);
+    NSData *data = [output.fileHandleForReading readDataToEndOfFileAndReturnError:nil];
+    [reader waitUntilExit];
+    dispatch_block_cancel(timeout);
+    if (reader.terminationStatus != 0 || !data.length) return nil;
+    return [NSPropertyListSerialization propertyListWithData:data options:NSPropertyListImmutable format:nil error:nil];
+}
+
 static NSString *capacity(double bytes) { return [NSString stringWithFormat:@"%.1f GB", bytes / 1e9]; }
 
 static NSString *speed(double bytes) {
@@ -749,7 +797,7 @@ typedef NS_ENUM(NSUInteger, MonitorPage) {
     if (next == MonitorPageOverview) {
         self.session.readsTemperature = !self.cpuTemperature.hidden;
         [self prepareOverview];
-    } else [self showApps:nil];
+    } else [self showApps:nil icons:nil];
     NSTimeInterval interval = next == MonitorPageOverview ? 1 : 5;
     __weak Monitor *weakSelf = self;
     self.timer = [NSTimer timerWithTimeInterval:interval repeats:YES block:^(NSTimer *timer) {
@@ -822,10 +870,11 @@ typedef NS_ENUM(NSUInteger, MonitorPage) {
         if (session.cancelled) return;
         NSDictionary *values = readingApps ? nil : overview(session);
         NSArray *ranking = readingApps ? appMemory(apps) : nil;
+        NSDictionary *icons = session.cancelled ? nil : rankingIcons(ranking);
         dispatch_async(dispatch_get_main_queue(), ^{
             session.busy = NO;
             if (self.session != session) return;
-            if (readingApps) [self showApps:ranking];
+            if (readingApps) [self showApps:ranking icons:icons];
             else [self showOverview:values];
         });
     });
@@ -869,7 +918,7 @@ typedef NS_ENUM(NSUInteger, MonitorPage) {
     }
     [self.graph setNeedsDisplay:YES];
 }
-- (void)showApps:(NSArray *)apps {
+- (void)showApps:(NSArray *)apps icons:(NSDictionary<NSString *, NSData *> *)icons {
     self.rankStatus.hidden = apps.count > 0;
     self.rankStatus.stringValue = apps ? @"暂无可读数据" : @"正在采样…";
     double scale = roundedScale(MAX(1e9, [apps.firstObject[@"bytes"] doubleValue]));
@@ -884,7 +933,10 @@ typedef NS_ENUM(NSUInteger, MonitorPage) {
         NSRunningApplication *app = apps[i][@"app"];
         double bytes = [apps[i][@"bytes"] doubleValue];
         row.fraction = bytes / scale;
-        ((NSImageView *)row.subviews[0]).image = app.icon;
+        NSString *path = app.bundleURL.path;
+        NSData *data = path ? icons[path] : nil;
+        NSImage *image = data ? [[NSImage alloc] initWithData:data] : nil;
+        ((NSImageView *)row.subviews[0]).image = image ?: app.icon;
         name.stringValue = app.localizedName ?: app.bundleIdentifier ?: @"应用";
         CGFloat available = NSWidth([name.cell drawingRectForBounds:name.bounds]);
         name.toolTip = name.attributedStringValue.size.width > available ? name.stringValue : nil;

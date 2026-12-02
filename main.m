@@ -1048,6 +1048,10 @@ static NSString *const panelAppearanceKey = @"panelAppearance";
 
 int main(void) {
     @autoreleasepool {
+        NSArray<NSString *> *arguments = NSProcessInfo.processInfo.arguments;
+        if (arguments.count > 2 && [arguments[1] isEqualToString:@"--read-ranking-icons"]) {
+            return WriteRankingIcons([arguments subarrayWithRange:NSMakeRange(2, arguments.count - 2)]);
+        }
         NSApplication *app = NSApplication.sharedApplication;
         __attribute__((objc_precise_lifetime)) CaffeineBar *delegate = [CaffeineBar new];
         app.delegate = delegate;

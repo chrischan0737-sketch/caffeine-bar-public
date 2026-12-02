@@ -1,5 +1,7 @@
 #import <Cocoa/Cocoa.h>
 
+int WriteRankingIcons(NSArray<NSString *> *paths);
+
 @interface Monitor : NSObject
 - (instancetype)initWithFrame:(NSRect)frame inView:(NSView *)parent;
 - (void)start;
